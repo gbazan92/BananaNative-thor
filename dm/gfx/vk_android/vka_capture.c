@@ -521,6 +521,7 @@ static void cap_put_region(uint32_t submit, const cap_regn *hh, const void *byte
     cap_chunk c = {CAP_REGN, CAP_RAW, sizeof *hh + hh->size, sizeof *hh + hh->size, submit, 0};
     if (fwrite(&c, sizeof c, 1, g_cap_w.f) != 1 || fwrite(hh, sizeof *hh, 1, g_cap_w.f) != 1 || fwrite(bytes, 1, (size_t)hh->size, g_cap_w.f) != hh->size) g_cap_w.err = 1;
     g_cap_w.raw += c.raw; g_cap_w.stored += c.stored + sizeof c;
+    cap_drain(&g_cap_w, 0);   // (the regions are most of a capture's bytes: drained like cap_put's)
 }
 static void cap_reg_write(uint32_t submit) {
     for (uint32_t i = 0; i < g_cap_nreg; i++) {

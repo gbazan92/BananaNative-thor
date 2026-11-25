@@ -91,9 +91,14 @@ const char *cap_layout(void);
 int cap_layout_matches(const char *layout, size_t n);   // a capture's CAP_LAYT text is this build's, or this build's before p_viewports carried the recording origin
 
 // Writing: chunks, compressed with LZFSE when that makes them smaller
-typedef struct { FILE *f; uint64_t raw, stored; int err; } cap_writer;
+// drain_every: after that many bytes stored since the last drain the writer flushes, syncs the written data and drops it from the page cache (Linux and Android:
+// fdatasync + posix_fadvise DONTNEED; elsewhere a flush only); 0 = CAP_DRAIN_BYTES. Why: on an AYN Thor (11 GiB) a 1.3 GB Ocarina of Time capture went through
+// /sdcard's page cache undrained and lmkd killed the game in the middle of it (2026-11-25). drains counts them
+#define CAP_DRAIN_BYTES (64ull << 20)
+typedef struct { FILE *f; uint64_t raw, stored; int err; uint64_t drain_every, drained; int drains; } cap_writer;
 int cap_open(cap_writer *w, const char *path);
 void cap_put(cap_writer *w, uint32_t tag, uint32_t submit, const void *data, uint64_t n, int compress);
+void cap_drain(cap_writer *w, int force);   // drains when drain_every bytes were stored since the last one (force: now); callers that fwrite to w->f themselves call it after
 int cap_close(cap_writer *w);
 // Reading: the whole file into memory, then chunk by chunk (data decompressed)
 typedef struct { uint8_t *buf; size_t n, pos; } cap_reader;

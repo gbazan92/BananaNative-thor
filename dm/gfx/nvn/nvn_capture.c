@@ -2,6 +2,10 @@
 #include "nvn_capture.h"
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #if defined(__APPLE__)
 #include <compression.h>
 __asm__(".linker_option \"-lcompression\"");   // libcompression (LZFSE) links itself: the host, the iOS app and the tests that compile this file need no link flag
@@ -154,6 +158,18 @@ void cap_put(cap_writer *w, uint32_t tag, uint32_t submit, const void *data, uin
     if (fwrite(&c, sizeof c, 1, w->f) != 1 || (c.stored && fwrite(z ? z : data, 1, (size_t)c.stored, w->f) != c.stored)) w->err = 1;
     w->raw += n; w->stored += c.stored + sizeof c;
     free(z);
+    cap_drain(w, 0);
+}
+void cap_drain(cap_writer *w, int force) {
+    if (!w->f) return;
+    uint64_t every = w->drain_every ? w->drain_every : CAP_DRAIN_BYTES;
+    if (!force && w->stored - w->drained < every) return;
+    if (fflush(w->f)) w->err = 1;
+#if defined(__linux__)
+    int fd = fileno(w->f);
+    if (fd >= 0) { fdatasync(fd); posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); }   // (a failed sync leaves the pages to the kernel, as before: not an error of the capture)
+#endif
+    w->drained = w->stored; w->drains++;
 }
 int cap_close(cap_writer *w) {
     if (!w->f) return 0;

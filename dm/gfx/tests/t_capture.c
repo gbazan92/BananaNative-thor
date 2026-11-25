@@ -189,6 +189,15 @@ int main(void) {
     FILE *f = fopen(path, "r+b"); fseeko(f, 0, SEEK_END); off_t n = ftello(f); fclose(f); truncate(path, n - 40);
     CHECK(cap_load(&rd, path) == 1, "a truncated capture still opens"); int r, bad = 0; while ((r = cap_next(&rd, &c, &d)) == 1) free(d); bad = r < 0; cap_unload(&rd);
     CHECK(bad, "a truncated capture ends in an error");
+    // a long capture drains what it wrote every drain_every bytes (a phone writing gigabytes: the page cache stays bounded) and reads back unchanged
+    { cap_writer dw; CHECK(cap_open(&dw, path), "open for the drained capture"); dw.drain_every = 4096;
+      static uint8_t blk[1000]; for (int i = 0; i < 1000; i++) blk[i] = (uint8_t)(i * 7);
+      for (int i = 0; i < 20; i++) cap_put(&dw, CAP_SEGM, 1, blk, sizeof blk, 0);
+      int drains = dw.drains; CHECK(cap_close(&dw), "the drained capture closes");
+      CHECK(drains >= 4, "every 4096 bytes written are drained");
+      int nb = 0, same = 1; CHECK(cap_load(&rd, path) == 1, "the drained capture loads");
+      while ((r = cap_next(&rd, &c, &d)) == 1) { if (c.tag == CAP_SEGM) { nb++; same &= c.raw == sizeof blk && !memcmp(d, blk, sizeof blk); } free(d); }
+      cap_unload(&rd); CHECK(nb == 20 && same && r == 0, "a drained capture reads back chunk for chunk"); }
     unlink(path);
     printf("t_capture: %d checks, %d failed\n", checks, failed);
     return failed != 0;
