@@ -178,6 +178,36 @@ static uint64_t pc_mem_total(void) {   // /proc/meminfo MemTotal in bytes (0 = n
     if (fd >= 0) { ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; const char *p = strstr(buf, "MemTotal:"); if (p) kb = strtoull(p + 9, NULL, 10); } }
     return kb << 10;
 }
+// A store from before it moved to the internal cache folder (<cache file>.d on shared storage), moved over once when the new folder has none: copied file by file,
+// the old one removed after the copy is whole. Its pages are dropped as they are copied (vka_pstore.h vkps_drop_pages: why)
+static void ps_move(const char *from, const char *to) {
+    char fd_[1200], td_[1200]; snprintf(td_, sizeof td_, "%s/" VKPS_DATA, to); snprintf(fd_, sizeof fd_, "%s/" VKPS_DATA, from);
+    struct stat st; if (!stat(td_, &st) || stat(fd_, &st)) return;   // the new folder has a store, or there is no old one
+    mkdir(to, 0770);
+    static const char *names[] = {VKPS_HDR, VKPS_DATA, VKPS_USE};
+    int ok = 1; uint64_t bytes = 0; uint64_t t0 = now_ns();
+    char *buf = malloc(1 << 20); if (!buf) return;
+    for (int i = 0; i < 3 && ok; i++) {
+        char a[1200], b[1200], bt[1220]; snprintf(a, sizeof a, "%s/%s", from, names[i]); snprintf(b, sizeof b, "%s/%s", to, names[i]); snprintf(bt, sizeof bt, "%s.tmp", b);
+        int in = open(a, O_RDONLY | O_CLOEXEC); if (in < 0) { if (i == 2) continue; ok = 0; break; }   // (no use file: the runs start counted from here)
+        int out = open(bt, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0660);
+        ssize_t n; off_t pos = 0;
+        while (out >= 0 && (n = read(in, buf, 1 << 20)) > 0) {
+            if (write(out, buf, (size_t)n) != n) { ok = 0; break; }
+            posix_fadvise(in, pos, n, POSIX_FADV_DONTNEED); pos += n; bytes += (uint64_t)n;
+        }
+        if (out < 0 || n < 0 || fsync(out)) ok = 0;
+        if (out >= 0) { posix_fadvise(out, 0, 0, POSIX_FADV_DONTNEED); close(out); }
+        close(in);
+        if (ok && rename(bt, b)) ok = 0;
+        if (!ok) unlink(bt);
+    }
+    free(buf);
+    if (ok) { for (int i = 0; i < 3; i++) { char a[1200]; snprintf(a, sizeof a, "%s/%s", from, names[i]); unlink(a); } rmdir(from);
+              VLOG("pipeline store moved from %s to %s (%.1f MB, %.0f ms)", from, to, bytes / 1e6, (now_ns() - t0) / 1e6); }
+    else { for (int i = 0; i < 3; i++) { char b[1200]; snprintf(b, sizeof b, "%s/%s", to, names[i]); unlink(b); }
+           VRED("pipeline store not moved from %s to %s (errno %d): the new store starts empty", from, to, errno); }
+}
 static void pc_open_once(void) {
     const char *e = getenv("DM_VK_PCACHE"), *t = getenv("DM_TEMP"), *home = getenv("HOME");
     if ((e && !strcmp(e, "0")) || vka_fp_guest()) g_pc_path[0] = 0;
@@ -203,8 +233,14 @@ static void pc_open_once(void) {
     }
     // The store, in a folder beside the whole-cache file (<file>.d): opened here, so the file is not read. DM_VK_PSTORE=0 reads the file as before
     if (g_pc_path[0] && VKA_ENV("DM_VK_PSTORE", 1)) {
-        snprintf(g_ps_dir, sizeof g_ps_dir, "%s.d", g_pc_path);
+        // Where: DM_VK_PSTORE_DIR, else the app's internal cache folder (TMPDIR, /data/...: not the FUSE-backed shared storage, whose own page cache under the
+        // file the store's page drops do not reach; and a cache folder Android may clear when storage runs short, which a store rebuilds), else beside the file
+        const char *pd = getenv("DM_VK_PSTORE_DIR"), *td = getenv("TMPDIR"), *gt = t && *t ? strrchr(t, '/') : NULL;
+        if (pd && *pd) snprintf(g_ps_dir, sizeof g_ps_dir, "%s", pd);
+        else if (td && !strncmp(td, "/data/", 6)) snprintf(g_ps_dir, sizeof g_ps_dir, "%s/vk_pstore-%s-%s" VKA_PCACHE_GEN, td, gt ? gt + 1 : "game", vka_driver_tag());
+        else snprintf(g_ps_dir, sizeof g_ps_dir, "%s.d", g_pc_path);
         int mb = VKA_ENV("DM_VK_PSTORE_MB", 512);
+        { char old[1100]; snprintf(old, sizeof old, "%s.d", g_pc_path); if (strcmp(old, g_ps_dir)) ps_move(old, g_ps_dir); }
         if (vkps_open(&g_ps, g_ps_dir, V.props.pipelineCacheUUID, mb > 0 ? (uint64_t)mb << 20 : 0)) {
             g_ps_on = 1;
             VLOG("pipeline store %s: %u pipelines, %.1f MB on disk, budget %d MiB (DM_VK_PSTORE_MB); each pipeline is read when it is made, the whole-cache file is not read "

@@ -73,6 +73,16 @@ static void vkps_drop(vkps *s, vkps_ent *e) {   // remove e, moving the entries 
     s->live -= VKPS_REC_HDR + e->len; s->n--; s->t[i].used = 0;
     for (uint32_t j = (i + 1) & m; s->t[j].used; j = (j + 1) & m) { vkps_ent x = s->t[j]; s->t[j].used = 0; *vkps_slot(s, x.key) = x; }
 }
+// The pages a read or write of the store brought into the page cache, given back at once: a warm store hands out its pipelines in a burst (the boot hold made
+// 3,245 in 1.6 s, reading ~250 MB, on an AYN Thor, 2026-11-25), and those pages pushed the game's file-backed memory pools out of the page cache; the game then
+// refaulted them (12,000-21,000 major faults a second) and lmkd killed it on PSI pressure with 4 GB still available. The store's bytes are read once a run each
+static void vkps_drop_pages(int fd, uint64_t off, uint64_t len) {
+#if defined(__linux__)
+    posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
+#else
+    (void)fd; (void)off; (void)len;
+#endif
+}
 static void vkps_path(const vkps *s, char *out, size_t n, const char *name) { snprintf(out, n, "%s/%s", s->dir, name); }
 static int vkps_write_file(const char *path, const void *d, size_t n) {   // whole or not at all, through <path>.tmp
     char tmp[600]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
@@ -130,6 +140,7 @@ static int vkps_get(vkps *s, uint64_t key, void **out, size_t *n) {
     uint8_t r[VKPS_REC_HDR]; uint8_t *d = malloc(len);
     int ok = d && pread(s->fd, r, sizeof r, (off_t)off) == (ssize_t)sizeof r && !memcmp(r, "PSE1", 4) && vkps_u64(r + 8) == key && vkps_u32(r + 4) == len &&
              pread(s->fd, d, len, (off_t)(off + VKPS_REC_HDR)) == (ssize_t)len && vkps_crc(d, len) == vkps_u32(r + 16);
+    vkps_drop_pages(s->fd, off, VKPS_REC_HDR + len);
     pthread_mutex_lock(&s->mu);
     e = vkps_slot(s, key);
     if (e->used && e->off == off) { if (ok) e->last = s->run; else vkps_drop(s, e); }
@@ -144,7 +155,7 @@ static int vkps_put(vkps *s, uint64_t key, const void *d, size_t n) {
     pthread_mutex_lock(&s->mu);
     uint64_t off = s->end;
     int ok = pwrite(s->fd, r, sizeof r, (off_t)off) == (ssize_t)sizeof r && pwrite(s->fd, d, n, (off_t)(off + VKPS_REC_HDR)) == (ssize_t)n;
-    if (ok) { s->end = off + VKPS_REC_HDR + n; vkps_index(s, key, off, (uint32_t)n, s->run); }
+    if (ok) { s->end = off + VKPS_REC_HDR + n; vkps_index(s, key, off, (uint32_t)n, s->run); vkps_drop_pages(s->fd, off, VKPS_REC_HDR + n); }   // (dirty pages: written back first, then dropped)
     else if (ftruncate(s->fd, (off_t)off)) {}   // (a partial record would cut the store at the next open)
     pthread_mutex_unlock(&s->mu);
     return ok;
