@@ -63,6 +63,8 @@
 #define DM_GAME_LOW_RAM_PLACE_PART_MB (dm_game.low_ram_place_part_mb)
 #define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB (dm_game.low_ram_img_cache_max_mb)
 #define DM_GAME_LOW_RAM_APP_POOL_MB (dm_game.low_ram_app_pool_mb)
+#define DM_GAME_LOW_RAM_IMG_RESERVE_MB (dm_game.low_ram_img_reserve_mb)
+#define DM_GAME_LOW_RAM_IMG_RESERVE_BIG_MB (dm_game.low_ram_img_reserve_big_mb)
 #define DM_GAME_SHARED_FONT_TTF (dm_game.shared_font_ttf)
 #define DM_GAME_NVN_API_MAJOR (dm_game.nvn_api_major)
 #define DM_GAME_NVN_API_MINOR (dm_game.nvn_api_minor)

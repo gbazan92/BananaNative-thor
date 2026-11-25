@@ -10,6 +10,7 @@
 #include "vka_pwlist.h"
 #include "vka_psogate.h"
 #include "vka_pwbusy.h"
+#include "vka_pccap.h"
 #include "vk_prewarm_seed.h"   // the profile's seed list (dm/games/<id>/vk_prewarm.bin; dm/games/game.py seed): dm_vk_prewarm_seed, dm_vk_prewarm_seed_len (0: none)
 #include "../nvn/nvn_mtl.h"
 #include <stdlib.h>
@@ -165,6 +166,12 @@ static void pw_load(void); static void pw_start(void); static int pw_save(void);
 static void *saver_main(void *a);
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;   // one save at a time (the saver thread, a forced save)
 static pthread_mutex_t g_sv_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sv_cv = PTHREAD_COND_INITIALIZER; static int g_sv_want, g_sv_up;
+static int g_pc_capped;   // the cache file was over its size cap (vka_pccap.h): this run started empty, and pw_load leaves the earlier runs' prewarm list out
+static uint64_t pc_mem_total(void) {   // /proc/meminfo MemTotal in bytes (0 = not known)
+    char buf[2048]; uint64_t kb = 0; int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) { ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; const char *p = strstr(buf, "MemTotal:"); if (p) kb = strtoull(p + 9, NULL, 10); } }
+    return kb << 10;
+}
 static void pc_open_once(void) {
     const char *e = getenv("DM_VK_PCACHE"), *t = getenv("DM_TEMP"), *home = getenv("HOME");
     if ((e && !strcmp(e, "0")) || vka_fp_guest()) g_pc_path[0] = 0;
@@ -198,6 +205,14 @@ static void pc_open_once(void) {
         uint32_t hl, ver, vendor, devid; uint8_t uuid[VK_UUID_SIZE];
         if (n) { memcpy(&hl, data, 4); memcpy(&ver, (uint8_t *)data + 4, 4); memcpy(&vendor, (uint8_t *)data + 8, 4); memcpy(&devid, (uint8_t *)data + 12, 4); memcpy(uuid, (uint8_t *)data + 16, VK_UUID_SIZE);
                  if (hl < 32 || ver != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vendor != V.props.vendorID || devid != V.props.deviceID || memcmp(uuid, V.props.pipelineCacheUUID, VK_UUID_SIZE)) { VLOG("pipeline cache %s is another driver's: started empty", g_pc_path); n = 0; } }
+    }
+    if (n) {   // the size cap (vka_pccap.h): a file over it is not read, and neither is the prewarm list that would make the same pipelines again
+        uint64_t total = pc_mem_total(), cap = vka_pccap_bytes(total, getenv("DM_VK_PCACHE_MAX_MB") ? VKA_ENV("DM_VK_PCACHE_MAX_MB", 0) : -1);
+        if (vka_pccap_over(n, cap)) {
+            VLOG("pipeline cache %s (%zu bytes) is over its size cap of %llu MiB (%s; MemTotal %.0f MiB): started empty, with no prewarm list of earlier runs; the next save replaces both "
+                 "with this run's pipelines (the profile's seed list is left out too)", g_pc_path, n, (unsigned long long)(cap >> 20), getenv("DM_VK_PCACHE_MAX_MB") ? "DM_VK_PCACHE_MAX_MB" : "the default on 12 GB or less", total / 1048576.0);
+            n = 0; g_pc_capped = 1;
+        }
     }
     g_pc_lib = g_pc_path[0] ? vka_shader_lib_id() : 0;
     memset(&g_pck, 0, sizeof g_pck);
@@ -1149,11 +1164,12 @@ static int pw_take(const uint8_t *d, size_t len, uint32_t *skipped, const char *
 static void pw_load(void) {
     if (!g_pw_path[0]) return;
     uint32_t skipped = 0; const char *why = NULL; int own = -1, seed = -1;
-    FILE *f = fopen(g_pw_path, "rb");
+    FILE *f = g_pc_capped ? NULL : fopen(g_pw_path, "rb");
+    if (g_pc_capped) { VLOG("prewarm list %s: left out with the pipeline cache over its size cap (rewritten as this run makes pipelines)", g_pw_path); g_pw_dirty = 1; }
     // No list of this driver's yet: the one every driver shared before 2026-11-18 (vka_fpenv.h vka_pwlist_name), once, so an update does not start cold. It may hold
     // other drivers' keys, which this driver's list (written from it at the next save) keeps; a vertex key of the other vertex input path is not made (pw_main). The
     // shared file stays for the other drivers
-    if (!f && g_pw_shared[0] && (f = fopen(g_pw_shared, "rb"))) { VLOG("prewarm list %s: none yet; the list every driver shared before, %s, taken as its start", g_pw_path, g_pw_shared); g_pw_dirty = 1; }
+    if (!f && !g_pc_capped && g_pw_shared[0] && (f = fopen(g_pw_shared, "rb"))) { VLOG("prewarm list %s: none yet; the list every driver shared before, %s, taken as its start", g_pw_path, g_pw_shared); g_pw_dirty = 1; }
     uint8_t *d = NULL; long sz = 0;
     if (f) { fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET); d = sz > 0 ? malloc((size_t)sz) : NULL; if (d && fread(d, 1, (size_t)sz, f) != (size_t)sz) { free(d); d = NULL; } fclose(f); }
     pthread_mutex_lock(&g_pw_mu);
@@ -1161,7 +1177,9 @@ static void pw_load(void) {
     else if ((own = d ? pw_take(d, (size_t)sz, &skipped, &why) : -1) < 0) { VLOG("prewarm list %s: %s, not used (rewritten as this run makes pipelines)", g_pw_path, d ? why : "unreadable"); g_pw_dirty = 1; }
     if (skipped) { VLOG("prewarm list %s: %u records with impossible values skipped (dropped at the next save)", g_pw_path, skipped); g_pw_dirty = 1; }
     free(d);
-    if (dm_vk_prewarm_seed_len && VKA_ENV("DM_VK_PREWARM_SEED", 1)) {
+    // The profile's seed is left out too while the cache is over its cap: it holds the same kind of list (Ocarina of Time's: 3,456 keys), and making it at the area load
+    // is the memory peak the cap is there to avoid (AYN Thor, 11 GiB, Turnip T30: 212 of 214 compiles before the lmkd kill were prewarm, 2026-11-20)
+    if (dm_vk_prewarm_seed_len && VKA_ENV("DM_VK_PREWARM_SEED", 1) && !g_pc_capped) {
         uint32_t sk = 0; const char *sw = NULL;
         seed = pw_take(dm_vk_prewarm_seed, dm_vk_prewarm_seed_len, &sk, &sw);
         if (seed < 0) VRED("prewarm seed of the profile (vk_prewarm.bin, %u bytes): %s, not used: dm/tools/vk_prewarm.py makes it again from a run of this host", (unsigned)dm_vk_prewarm_seed_len, sw);

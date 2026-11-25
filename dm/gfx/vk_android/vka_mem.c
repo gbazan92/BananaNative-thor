@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #include "vka_mapbudget.h"
 #include "vka_rsslog.h"
+#include "vka_psilog.h"
 #include "vka_fd_alias.h"
 #include "vka_placefail.h"
 #include "vka_fileback.h"
@@ -1585,13 +1586,33 @@ static void rss_log(const char *why) {
     vkrs_format(line, sizeof line, &st, roll, mi);
     LOG("[mem] rss: %s; read in %.0f ms (%s, DM_MEM_RSSLOG)", line, ms, why);
 }
+// The `[mem] psi:` line (vka_psilog.h): every DM_MEM_PSILOG seconds (0 off, the default), the PSI stall time, refaults, major faults, direct reclaim, swap traffic and
+// this process's storage reads since the last line. Small files only (no smaps), so it costs well under a millisecond and can run every second through an area load;
+// the line goes to logcat too, so the last one before an lmkd kill survives the process
+static void psi_tick(int every) {
+    static vkpsi_t prev; static int have, n;
+    if (++n < every) return;
+    n = 0;
+    static char psi[512], vm[16384], mi[4096], st[1024], io[512], kg[64]; char line[1024];
+    rss_slurp("/proc/pressure/memory", psi, sizeof psi); rss_slurp("/proc/vmstat", vm, sizeof vm); rss_slurp("/proc/meminfo", mi, sizeof mi);
+    rss_slurp("/proc/self/stat", st, sizeof st); rss_slurp("/proc/self/io", io, sizeof io); rss_slurp("/sys/class/kgsl/kgsl/page_alloc", kg, sizeof kg);
+    vkpsi_t cur; vkpsi_init(&cur); vkpsi_parse(&cur, psi, vm, mi, st, io, kg[0] ? kg : NULL);
+    if (!have) { have = 1; prev = cur; if (!psi[0]) LOG("[mem] psi: /proc/pressure/memory not readable: stall times stay 0 (DM_MEM_PSILOG)"); return; }
+    uint64_t vka_frame(void);
+    vkpsi_format(line, sizeof line, &prev, &cur);
+    LOG("[mem] psi: %s; frame %llu (%d s, DM_MEM_PSILOG)", line, (unsigned long long)vka_frame(), every);
+    prev = cur;
+}
 static void *rss_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-rss");
     const char *e = getenv("DM_MEM_RSSLOG"); int period = e && *e ? atoi(e) : 60;
-    if (period <= 0) return NULL;
+    const char *pe = getenv("DM_MEM_PSILOG"); int psi = pe && *pe ? atoi(pe) : 0;
+    if (period <= 0 && psi <= 0) return NULL;
     uint64_t vka_frame(void); int first = 0; uint64_t last = mono_ns();
     for (;;) {
         sleep(1);
+        if (psi > 0) psi_tick(psi);
+        if (period <= 0) continue;
         uint64_t now = mono_ns();
         if (!first && vka_frame() > 0) { first = 1; last = now; rss_log("first frame"); }
         else if (now - last >= (uint64_t)period * 1000000000ull) { last = now; rss_log("periodic"); }

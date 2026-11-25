@@ -35,6 +35,11 @@ mem_reserve	0x468000000
 mem_alias	0x200000000
 mem_stack	0x10000000
 app_pool	0x240000000
+# The first area load makes about 1,350 images within 3 s (161 -> 1,250 MiB, with a 12288x12288 D16 map of 299 MiB): kgsl's pool rose by 1.5 GB and lmkd killed the
+# game on an 11 GiB AYN Thor (Turnip and Qualcomm). Committing image memory at boot (vka_imgmem.c reserve) let Qualcomm's 840 build start where it was killed 2 of 2
+# without it; the big block is for the 299 MiB map
+low_ram_img_reserve_mb	1280
+low_ram_img_reserve_big_mb	320
 sys_resource	0x3000000
 # Android, devices of 12 GB or less by default (DM_VK_LOW_RAM=1 on larger dual-screen devices): pools >= 64 MiB placed in 16 MiB parts and texture cache ceiling 1280 MiB; low_ram_app_pool_mb is omitted because main sizes SetHeapSize as TotalMemorySize - 2.80 GiB and requires the 9216 MiB total for its 6.20 GiB heap
 low_ram_place_part_mb	64

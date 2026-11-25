@@ -25,6 +25,17 @@ uint64_t vka_memu_n_cross, vka_memu_n_dropped, vka_memu_n_nbar;   // entries mad
 // A task or mesh shader whose compute may run before draws that came before a game barrier in the pass: it writes no memory (those draws may read what it overwrites)
 // and samples no texture or image (one may be what they draw into). Reads of buffers are fine: those draws write none (a draw that writes memory makes the next game
 // barrier end the pass, vka_rp_game_barrier, and the entries past it go). 378 of OoT's 495 mesh shaders bind neither
+// A task or mesh shader whose compute form may run for a draw a render condition then skips (vka_exec.c memu_cond): it writes no memory (no writable storage buffer, no
+// storage image, no raw global memory), so running it changes nothing but its own arena entry. Texture reads are fine here: no barrier is crossed
+static int memu_spec_ok(const vka_shader *s) {
+    if (!s || !s->e || !s->b) return 1;
+    for (unsigned i = 0; i < s->e->bind_count; i++) switch (s->b[i].kind) {
+        case DMSH_VK_KIND_SBUF: case DMSH_VK_KIND_SBUF_UBO: if (s->b[i].flags & DMSH_VK_BF_RW) return 0; break;
+        case DMSH_VK_KIND_IMG: case DMSH_VK_KIND_GMEM_LOG: case DMSH_VK_KIND_UNKNOWN: return 0;
+        default: break;
+    }
+    return 1;
+}
 static int memu_hoistable(const vka_shader *s) {
     if (!s || !s->e || !s->b) return 1;
     for (unsigned i = 0; i < s->e->bind_count; i++) switch (s->b[i].kind) {
@@ -107,9 +118,16 @@ static void memu_restart(void) {
     if (MB.fresh || !VKA_ENV("DM_VK_MESH_EMU_RESET", 1)) return;   // (a fresh arena's control words were cleared when it was taken)
     vk.vkCmdFillBuffer(g_cb, MB.ctl, (VkDeviceSize)VKA_MEMU_CTL_COUNTER * 4, 4, 0);
 }
+// The output locations the draw's pixel shader reads, as draw_body pairs it (resolve(d->bst[1], 1)): the compute form stores only those (vka_memu_cs_keep). No pixel shader
+// (a depth-only pass, as Ocarina of Time's prepasses): none, only the position. One that cannot be resolved or read: every location
+static uint64_t memu_keep(const vka_dstate *d) {
+    vka_shader *fs = NULL; unsigned b = 0;
+    if (!resolve(d->bst[1], 1, &fs, &b) || (b & (1u << 1 | VKA_BAD_MISSING))) return VKA_MEMU_KEEP_ALL;
+    return fs ? vka_memu_fs_keep(fs) : 0;
+}
 enum { MEMU_BEGIN, MEMU_ADD, MEMU_SETUP, MEMU_TASK, MEMU_DIST, MEMU_MESH, MEMU_END };
 // Phase MEMU_ADD returns 0 when the look-ahead stops before this draw (bars: the game barriers the look-ahead crossed before it; its shaders are not hoistable), else 1
-int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8_t *p, int idx, int bars) {
+int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8_t *p, int idx, int bars, int spec) {
     if (phase == MEMU_BEGIN) { vka_memu_order_reset(&MB.o); MB.live = 0; MB.ntask = 0; MB.bars = 0; MB.fresh = 0; g_memu_cur = NULL; return 1; }
     if (phase == MEMU_ADD) {
         if (MB.o.n == MEMU_MAX || !g_cb) return 1;
@@ -118,6 +136,8 @@ int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8
         { vka_shader *m = NULL; unsigned b2 = 0; if (d->bst[1] && d->bst[1] != mp && resolve(d->bst[1], 7, &m, &b2) && (m || (b2 & 1u << 7))) mp = d->bst[1]; }
         int res = resolve(mp, 6, &ts, &bad) && resolve(mp, 7, &ms, &bad) && !bad && ms;
         if (bars > 0 && (!res || !memu_hoistable(ts) || !memu_hoistable(ms))) return 0;
+        if (spec == 1 && (!res || !memu_spec_ok(ts) || !memu_spec_ok(ms))) return 0;   // (past a render condition: vka_exec.c memu_cond)
+        if (spec >= 2 && (!res || !memu_hoistable(ts) || !memu_hoistable(ms))) return 0;   // (past a render target change: vka_exec.c memu_rtx)
         if (!MB.live) {
             MB.live = -1;
             int sa = V.sb_align > 64 ? (int)V.sb_align : 64;
@@ -135,7 +155,7 @@ int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8
         if (!res) return 1;
         vka_memu_sh *mi = vka_memu_of(ms), *ti = ts ? vka_memu_of(ts) : NULL;
         if (!mi || (ts && !ti)) return 1;
-        E->ts = ts; E->ms = ms; E->vs = vka_memu_vs_of(ms); E->mcs = vka_memu_cs_of(ms, !vka_depth_zero()); E->tcs = ts ? vka_memu_cs_of(ts, 0) : NULL;
+        E->ts = ts; E->ms = ms; E->vs = vka_memu_vs_of(ms); E->mcs = vka_memu_cs_keep(ms, !vka_depth_zero(), memu_keep(d)); E->tcs = ts ? vka_memu_cs_of(ts, 0) : NULL;
         if (!E->vs || !E->mcs || (ts && !E->tcs)) return 1;
         vka_shader *c5[VKA_NSTAGE] = {0};
         c5[5] = E->mcs; if (!vka_layout_of(c5, 1, &E->ml) || !(E->mp = vka_cs_pipeline(E->mcs, &E->ml))) return 1;

@@ -279,6 +279,11 @@ def header(g):
     lap = g.get('low_ram_app_pool_mb', '0')   # the total GetInfo reports, MiB, below the profile's app_pool, which stays the pool (hle_svc.c reported_total; DM_APP_POOL_MB overrides)
     if not lap.isdigit() or int(lap) and not 1024 <= int(lap) < g.int('app_pool') >> 20:
         sys.exit(f"{g.id}: low_ram_app_pool_mb must be 0 (not set) or 1024 MiB to below the profile's app_pool ({g.int('app_pool') >> 20} MiB): {lap}")
+    lir = g.get('low_ram_img_reserve_mb', '0')   # image memory committed at the first image and kept, MiB (vka_imgmem.c, vka_imres.h; DM_VK_IMGMEM_RESERVE_MB overrides)
+    if not lir.isdigit() or int(lir) and not 256 <= int(lir) <= 8192: sys.exit(f'{g.id}: low_ram_img_reserve_mb must be 0 (not set) or 256 to 8192 MiB: {lir}')
+    lib = g.get('low_ram_img_reserve_big_mb', '0')   # the reserve's big block, MiB: the images over 32 MiB that fit it (DM_VK_IMGMEM_RESERVE_BIG_MB overrides)
+    if not lib.isdigit() or int(lib) and not 64 <= int(lib) <= 1024: sys.exit(f'{g.id}: low_ram_img_reserve_big_mb must be 0 (not set) or 64 to 1024 MiB: {lib}')
+    if int(lib) and not int(lir): sys.exit(f'{g.id}: low_ram_img_reserve_big_mb needs low_ram_img_reserve_mb (the big block is part of the reserve)')
     vcr = g.get('vconv_range', 'off')   # vertex attributes converted on the CPU only over the vertices each draw reads (nvn_mtl.m vc_draw_range): on / off
     if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
     mml = g.get('mem_map_limit', 'on')   # MapPhysicalMemory refused beyond the application pool, as on Horizon (hle_svc.c): on / off
@@ -538,6 +543,7 @@ def header(g):
          f'#define DM_GAME_AV1_DAV1D {int(av1 == "dav1d")}',
          f'#define DM_GAME_PLACE_COALESCE_PCT {int(pcp) if pcp else -1}',
          f'#define DM_GAME_LOW_RAM_PLACE_PART_MB {int(lpp)}', f'#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB {int(lic)}', f'#define DM_GAME_LOW_RAM_APP_POOL_MB {int(lap)}',
+         f'#define DM_GAME_LOW_RAM_IMG_RESERVE_MB {int(lir)}', f'#define DM_GAME_LOW_RAM_IMG_RESERVE_BIG_MB {int(lib)}',
          f'#define DM_GAME_ROMFS_SUBST {q(rsub)}',
          f'#define DM_GAME_TURNIP_ENV {q(tenv)}',
          f'#define DM_GAME_VRS_PASSES {q(vrsp)}',

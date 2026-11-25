@@ -17,6 +17,8 @@ enum { VKTL_KEEP_FRAMES = 2,      // an image used in the current or the previou
        VKTL_GPU_FRAMES = 120 };   // an image whose content is only the GPU's (rendered, not uploaded): kept whatever its age, unless the system is stalling hard on memory; then it goes after this many unused frames and after every image that can be uploaded again
 #define VKTL_FLOOR (512 * VKTL_MIB)
 #define VKTL_12GB (12 * 1024 * VKTL_MIB)   // the 12 GB class: the reserve rules below treat MemTotal at or under this differently
+#define VKTL_LOW_RESERVE (1536 * VKTL_MIB)   // the reserve floor of devices from VKTL_LOW_FROM to the 12 GB class, with the pressure term on (vktl_reserve)
+#define VKTL_LOW_FROM (8 * 1024 * VKTL_MIB)   // under this the floor would take too large a share of RAM: those keep the 32nd's rule
 
 typedef struct {
     uint64_t mem_total, mem_avail;     // /proc/meminfo MemTotal and MemAvailable (0 = not known)
@@ -61,7 +63,7 @@ static inline vktl_cfg vktl_cfg_check(vktl_cfg c) {
 static inline uint64_t vktl_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 // What RAM keeps free for the game's own growth, the rest of the process and the system.
 //   DM_VK_IMG_RESERVE_MB > 0   that many MiB
-//   DM_VK_IMG_RESERVE_MB = 0   adaptive (the default): a 32nd, at least 512 MiB, and an eighth on a device of 12 GB or less while the system stalls on memory
+//   DM_VK_IMG_RESERVE_MB = 0   adaptive (the default): a 32nd, at least 512 MiB (1536 MiB on a device of 8 to 12 GB), and an eighth on a device of 12 GB or less while the system stalls on memory
 //                              (pressed, vktl_psi_update). The eighth is the protection the 12 GB class needs from lmkd; while the system is not stalling it costs the
 //                              cache nothing, and a cache made to give back an eighth of a 12 GB phone's RAM to a reserve nothing was asking for evicts and re-uploads the
 //                              scene's textures instead (the regression this rule fixes)
@@ -78,7 +80,11 @@ static inline uint64_t vktl_reserve(uint64_t mem_total, const vktl_cfg *c, int p
     if (!c->psi) return mem_total && mem_total <= VKTL_12GB ? mem_total / 8 : small;
     // What keeps lmkd away where the game itself needs nearly all the RAM the system leaves (Ocarina of Time on an Odin 2 Portal, 11 GiB: the images grew to 3.2 GiB
     // without one prune while MemAvailable stayed above 512 MiB, and lmkd killed the game)
-    if (pressed && mem_total && mem_total <= VKTL_12GB) { uint64_t big = mem_total / 8; if (big > small) return big; }
+    if (pressed && mem_total && mem_total <= VKTL_12GB) { uint64_t big = mem_total / 8; if (big > small) small = big; }
+    // The 12 GB class keeps at least VKTL_LOW_RESERVE whether or not the system stalls: Ocarina of Time on 11 GiB phones (#443, #438) was killed by lmkd with PSI
+    // some avg10 at only 7 % (under the hold mark), the limit at ~2.8 GiB against a ~0.9 GiB working set, so ~1 GiB of stale images went into the next area load.
+    // 1536 MiB is the reserve players measured getting through it (DM_VK_IMG_RESERVE_MB=1536); the working set is still never evicted (vka_tex.c prune)
+    if (mem_total >= VKTL_LOW_FROM && mem_total <= VKTL_12GB && small < VKTL_LOW_RESERVE) small = VKTL_LOW_RESERVE;
     return small;
 }
 

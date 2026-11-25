@@ -35,7 +35,10 @@ void vka_memu_rec_mesh(const vka_memu_layout *L, uint32_t rec[32]);
 // mesh workgroup count into the arena where OpEmitMeshTasksEXT was; a mesh module finds its task by a binary search of the offsets and copies that task's payload into
 // its own workgroup memory, and stores its vertices and primitives into the arena where it stored its outputs (no OpSetMeshOutputsEXT). Its workgroup index is the one
 // the program reads as WorkgroupId (CtaId): its index among its task's mesh workgroups, or, without a task, the draw's first workgroup plus its own index (task: the same)
-uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);
+// keep: the user output locations whose stores stay (bit L for location L; VKA_MEMU_KEEP_ALL every one). A store into a location outside it is left out: the pixel shader
+// the draw pairs with never reads it (vka_memu.c vka_memu_cs_of), so the driver drops its arithmetic too. Position, PointSize, the indices and the cull flag always stay
+#define VKA_MEMU_KEEP_ALL (~0ull)
+uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_nw, char *err, size_t errn);
 // The vertex shader that draws a mesh layout's arena words: indexed (VertexIndex = the arena vertex) or expanded (VertexIndex = slot x DRAWV + primitive x corners +
 // corner), with Position (Invariant), PointSize for points, every per-vertex location, and every per-primitive location as an output of each of its corners. Set 0
 // binding VKA_MEMU_ARENA_BINDING. malloc'd (*out_nw words), NULL with the reason in err

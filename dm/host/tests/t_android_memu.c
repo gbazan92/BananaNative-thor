@@ -44,7 +44,7 @@ static int convert(const uint32_t *w, size_t nw, int gl, const char *tag, vka_me
     char err[256]; size_t fn = 0; uint32_t *fz = vka_spv_spec_freeze(w, nw, 0, (uint32_t)gl, &fn);
     const uint32_t *src = fz ? fz : w; size_t sn = fz ? fn : nw;
     if (!vka_memu_layout_of(src, sn, L, err, sizeof err)) { printf("  %s: layout refused: %s\n", tag, err); free(fz); return 0; }
-    size_t on = 0; uint32_t *o = vka_memu_cs(src, sn, &on, err, sizeof err);
+    size_t on = 0; uint32_t *o = vka_memu_cs(src, sn, VKA_MEMU_KEEP_ALL, &on, err, sizeof err);
     int ok = o != NULL, out = g_out && !gl;
     if (out) dump(tag, "in", src, sn);
     if (o && out) dump(tag, "cs", o, on);
@@ -136,13 +136,26 @@ int main(void) {
     convert(MEMU_MESH_PTS, sizeof MEMU_MESH_PTS / 4, 0, "mesh_pts", &L);
     convert(MEMU_TASK, sizeof MEMU_TASK / 4, 0, "task", &L);
     {   // the converted triangle mesh stores every word of its outputs into the arena: 4 (position) + 1 (z again) + 4 (location 0) + 1 (location 2's component) + 3 (indices)
-        size_t n; uint32_t *o = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, &n, err, sizeof err);
+        size_t n; uint32_t *o = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, VKA_MEMU_KEEP_ALL, &n, err, sizeof err);
         CHECK(o && count_op(o, n, 62) >= 13, "13 word stores into the arena at least (%d stores)", o ? count_op(o, n, 62) : -1);
         int bind = 0; for (size_t i = 5; o && i < n; i += o[i] >> 16) if ((o[i] & 0xffff) == 71 && o[i + 2] == 33 && (o[i + 3] == VKA_MEMU_ARENA_BINDING || o[i + 3] == VKA_MEMU_REC_BINDING)) bind++;
         CHECK(bind == 2, "the arena and the records bound at VKA_MEMU_ARENA_BINDING / _REC_BINDING");
         // position invariance: each floating-point result NoContraction, once (the fixture's OpFMul, and its OpFAdd that already was)
         CHECK(o && count_dec(o, n, 42) == 2, "the OpFMul and the OpFAdd NoContraction, each once (%d)", o ? count_dec(o, n, 42) : -1);
         free(o);
+    }
+    {   // trimmed to the locations the paired pixel shader reads: location 0 kept, location 2 (one component) left out; none kept: both left out, position and indices stay
+        size_t na = 0, n0 = 0, nn = 0;
+        uint32_t *all = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, VKA_MEMU_KEEP_ALL, &na, err, sizeof err);
+        uint32_t *k0 = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, 1ull << 0, &n0, err, sizeof err);
+        uint32_t *kn = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, 0, &nn, err, sizeof err);
+        int sa = all ? count_op(all, na, 62) : -1, s0 = k0 ? count_op(k0, n0, 62) : -1, sn = kn ? count_op(kn, nn, 62) : -1;
+        CHECK(all && k0 && kn && s0 == sa - 1 && sn == sa - 5, "keep {0}: one store fewer (location 2's component); keep {}: five fewer (%d, %d, %d)", sa, s0, sn);
+        CHECK(k0 && validate(k0, n0, "mesh_tri_keep0"), "the trimmed module (keep {0}) is valid");
+        CHECK(kn && validate(kn, nn, "mesh_tri_keepnone"), "the trimmed module (keep {}) is valid");
+        uint32_t *same = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, 0x5, &n0, err, sizeof err);
+        CHECK(same && count_op(same, n0, 62) == sa, "keep {0, 2}: every store stays (%d)", same ? count_op(same, n0, 62) : -1);
+        free(all); free(k0); free(kn); free(same);
     }
     {   // the pixel shader made flat
         uint32_t *o = vka_memu_fs_flat(MEMU_FS_PRIM, sizeof MEMU_FS_PRIM / 4, &on, err, sizeof err);

@@ -46,7 +46,7 @@ typedef const char *dm_modules_row_t;
     X(int, tex_dyn_slots, TEX_DYN_SLOTS) X(int, tex_soft, TEX_SOFT) X(int, ram_saver_soft, RAM_SAVER_SOFT) X(int, occlusion_split_pass, OCCLUSION_SPLIT_PASS) \
     X(int, nonuniform_texture_arrays, NONUNIFORM_TEXTURE_ARRAYS) X(int, event_wait, EVENT_WAIT) X(int, gpu_ts_segment, GPU_TS_SEGMENT) X(int, draw_barriers_game, DRAW_BARRIERS_GAME) \
     X(int, vconv_range, VCONV_RANGE) X(int, av1_dav1d, AV1_DAV1D) X(int, place_coalesce_pct, PLACE_COALESCE_PCT) X(int, low_ram_place_part_mb, LOW_RAM_PLACE_PART_MB) \
-    X(int, low_ram_img_cache_max_mb, LOW_RAM_IMG_CACHE_MAX_MB) X(int, low_ram_app_pool_mb, LOW_RAM_APP_POOL_MB) X(int, shared_font_ttf, SHARED_FONT_TTF) \
+    X(int, low_ram_img_cache_max_mb, LOW_RAM_IMG_CACHE_MAX_MB) X(int, low_ram_app_pool_mb, LOW_RAM_APP_POOL_MB) X(int, low_ram_img_reserve_mb, LOW_RAM_IMG_RESERVE_MB) X(int, low_ram_img_reserve_big_mb, LOW_RAM_IMG_RESERVE_BIG_MB) X(int, shared_font_ttf, SHARED_FONT_TTF) \
     X(int, nvn_api_major, NVN_API_MAJOR) X(int, nvn_api_minor, NVN_API_MINOR) X(int, fg_mv, FG_MV) X(unsigned, fg_features, FG_FEATURES) \
     X(double, fg_tune_ratio, FG_TUNE_RATIO) X(double, fg_tune_tol, FG_TUNE_TOL) X(double, fg_tune_edge, FG_TUNE_EDGE) X(double, fg_tune_cut_res, FG_TUNE_CUT_RES) \
     X(double, fg_tune_cut_corr, FG_TUNE_CUT_CORR) X(double, fg_tune_cut_mv, FG_TUNE_CUT_MV) X(int, fg_tune_fill, FG_TUNE_FILL) X(int, fg_tune_soft, FG_TUNE_SOFT) \

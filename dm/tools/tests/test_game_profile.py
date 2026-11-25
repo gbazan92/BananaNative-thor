@@ -249,13 +249,31 @@ class LowRam(unittest.TestCase):
         return [ln for ln in h.splitlines() if 'LOW_RAM' in ln]
 
     def test_unset_is_zero(self):
-        self.assertEqual(self.macros(''), ['#define DM_GAME_LOW_RAM_PLACE_PART_MB 0', '#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB 0', '#define DM_GAME_LOW_RAM_APP_POOL_MB 0'])
+        self.assertEqual(self.macros(''), ['#define DM_GAME_LOW_RAM_PLACE_PART_MB 0', '#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB 0', '#define DM_GAME_LOW_RAM_APP_POOL_MB 0',
+                                           '#define DM_GAME_LOW_RAM_IMG_RESERVE_MB 0', '#define DM_GAME_LOW_RAM_IMG_RESERVE_BIG_MB 0'])
 
     def test_valid(self):
         self.assertEqual(self.macros('low_ram_place_part_mb\t256\nlow_ram_img_cache_max_mb\t1024\n'),
-                         ['#define DM_GAME_LOW_RAM_PLACE_PART_MB 256', '#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB 1024', '#define DM_GAME_LOW_RAM_APP_POOL_MB 0'])
+                         ['#define DM_GAME_LOW_RAM_PLACE_PART_MB 256', '#define DM_GAME_LOW_RAM_IMG_CACHE_MAX_MB 1024', '#define DM_GAME_LOW_RAM_APP_POOL_MB 0',
+                          '#define DM_GAME_LOW_RAM_IMG_RESERVE_MB 0', '#define DM_GAME_LOW_RAM_IMG_RESERVE_BIG_MB 0'])
         for rows in ('low_ram_place_part_mb\t16\n', 'low_ram_place_part_mb\t0\n', 'low_ram_img_cache_max_mb\t512\n', 'low_ram_img_cache_max_mb\t65536\n'):
             self.assertEqual(header(rows), (0, ''), rows)
+
+    def test_img_reserve(self):
+        # the image memory reserve (vka_imgmem.c, vka_imres.h): its total and its big block, in MiB
+        self.assertEqual(self.macros('low_ram_img_reserve_mb\t1280\nlow_ram_img_reserve_big_mb\t320\n')[-2:],
+                         ['#define DM_GAME_LOW_RAM_IMG_RESERVE_MB 1280', '#define DM_GAME_LOW_RAM_IMG_RESERVE_BIG_MB 320'])
+        for rows in ('low_ram_img_reserve_mb\t256\n', 'low_ram_img_reserve_mb\t8192\n', 'low_ram_img_reserve_mb\t1024\nlow_ram_img_reserve_big_mb\t64\n',
+                     'low_ram_img_reserve_mb\t1024\nlow_ram_img_reserve_big_mb\t1024\n'):
+            self.assertEqual(header(rows), (0, ''), rows)
+        for rows, msg in (('low_ram_img_reserve_mb\t128\n', 'low_ram_img_reserve_mb must be'), ('low_ram_img_reserve_mb\t9000\n', 'low_ram_img_reserve_mb must be'),
+                          ('low_ram_img_reserve_mb\t1 GB\n', 'low_ram_img_reserve_mb must be'),
+                          ('low_ram_img_reserve_mb\t1024\nlow_ram_img_reserve_big_mb\t32\n', 'low_ram_img_reserve_big_mb must be'),
+                          ('low_ram_img_reserve_mb\t1024\nlow_ram_img_reserve_big_mb\t2048\n', 'low_ram_img_reserve_big_mb must be'),
+                          ('low_ram_img_reserve_big_mb\t320\n', 'low_ram_img_reserve_big_mb needs low_ram_img_reserve_mb')):
+            rc, out = header(rows)
+            self.assertNotEqual(rc, 0, rows)
+            self.assertIn(msg, out, rows)
 
     def test_rejected(self):
         for rows, msg in (('low_ram_place_part_mb\t8\n', 'low_ram_place_part_mb must be'), ('low_ram_place_part_mb\t0x100\n', 'low_ram_place_part_mb must be'),
@@ -267,9 +285,9 @@ class LowRam(unittest.TestCase):
 
     def test_app_pool(self):   # a 9 GiB app_pool (9216 MiB), as Fire Emblem Fortune's Weave's
         big = TSV.replace('app_pool\t0x100000', 'app_pool\t0x240000000')
-        self.assertEqual(self.macros('low_ram_app_pool_mb\t5632\n', big)[-1], '#define DM_GAME_LOW_RAM_APP_POOL_MB 5632')
+        self.assertEqual(self.macros('low_ram_app_pool_mb\t5632\n', big)[2], '#define DM_GAME_LOW_RAM_APP_POOL_MB 5632')
         for rows in ('low_ram_app_pool_mb\t0\n', 'low_ram_app_pool_mb\t1024\n', 'low_ram_app_pool_mb\t9215\n'):
-            self.assertEqual(self.macros(rows, big)[-1].split()[-1], rows.split()[-1], rows)
+            self.assertEqual(self.macros(rows, big)[2].split()[-1], rows.split()[-1], rows)
         with tempfile.TemporaryDirectory() as d:
             for rows in ('low_ram_app_pool_mb\t1023\n', 'low_ram_app_pool_mb\t9216\n', 'low_ram_app_pool_mb\t10000\n', 'low_ram_app_pool_mb\t0x1600\n', 'low_ram_app_pool_mb\t-1\n'):
                 Path(d, ID).mkdir(exist_ok=True)

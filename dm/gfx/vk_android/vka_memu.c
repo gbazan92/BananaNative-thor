@@ -62,6 +62,56 @@ static vka_shader *derive(vka_shader *s, const dmsh_vk_entry *e, VkShaderModule 
     if (kind == 2) { v->b = NULL; v->c1_len = 0; }
     return v;
 }
+#define VKA_MEMU_KEY_TRIM 0x5452494d00000000ull
+static vka_shader *cs_make(vka_shader *s, vka_memu_sh *d, int gl, uint64_t keep) {
+    char err[256] = ""; size_t nb = 0, fn = 0, on = 0;
+    uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
+    uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
+    uint32_t *o = w ? vka_memu_cs(fz ? fz : w, fz ? fn : nb / 4, keep, &on, err, sizeof err) : NULL;
+    VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
+    free(w); free(fz); free(o);
+    if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form%s not made (%s)%s", stage_name(s->e->stage), (unsigned long long)s->key, keep == VKA_MEMU_KEEP_ALL ? "" : " (trimmed)", err[0] ? err : "vkCreateShaderModule failed", keep == VKA_MEMU_KEEP_ALL ? "; its draws are skipped" : "; the whole form is used"); return NULL; }
+    dmsh_vk_entry *e = malloc(sizeof *e); *e = d->ce; e->key = s->key ^ VKA_MEMU_KEY_CS ^ (gl ? VKA_MEMU_KEY_GL : 0);
+    if (keep != VKA_MEMU_KEEP_ALL) e->key ^= VKA_MEMU_KEY_TRIM ^ (keep + 1) * 0x9e3779b97f4a7c15ull;   // (its own key: the pipeline cache and the prewarm list tell them apart)
+    e->flags &= (uint16_t)~DMSH_VK_F_GL_DEPTH;   // (the depth convention is in the module)
+    vka_shader *v = derive(s, e, mod, 1);
+    return v;
+}
+vka_shader *vka_memu_cs_keep(vka_shader *s, int gl, uint64_t keep) {
+    vka_memu_sh *d = vka_memu_of(s); if (!d) return NULL;
+    uint64_t locs = vka_memu_vs_locs(&d->L);
+    if (keep == VKA_MEMU_KEEP_ALL || !VKA_ENV("DM_VK_MESH_EMU_TRIM", 1) || (keep & locs) == locs) return vka_memu_cs_of(s, gl);
+    keep &= locs; gl = gl && (s->e->flags & DMSH_VK_F_GL_DEPTH) ? 1 : 0;
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < d->ntrim[gl]; i++) if (d->trim[gl][i].keep == keep) { vka_shader *h = d->trim[gl][i].s; pthread_mutex_unlock(&g_mu); return h ? h : vka_memu_cs_of(s, gl); }
+    int full = d->ntrim[gl] == 8;
+    pthread_mutex_unlock(&g_mu);
+    if (full) return vka_memu_cs_of(s, gl);
+    vka_shader *v = cs_make(s, d, gl, keep);   // (NULL: remembered as such, the whole form is used)
+    pthread_mutex_lock(&g_mu);
+    for (int i = 0; i < d->ntrim[gl]; i++) if (d->trim[gl][i].keep == keep) { vka_shader *h = d->trim[gl][i].s; pthread_mutex_unlock(&g_mu); if (v) { vk.vkDestroyShaderModule(V.dev, v->mods[DMSH_VK_MOD_BASE], NULL); free((void *)v->e); free(v); } return h ? h : vka_memu_cs_of(s, gl); }
+    if (d->ntrim[gl] < 8) { d->trim[gl][d->ntrim[gl]].keep = keep; d->trim[gl][d->ntrim[gl]].s = v; d->ntrim[gl]++; }
+    pthread_mutex_unlock(&g_mu);
+    if (v) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VLOG("mesh shader %016llx: compute form trimmed to output locations %#llx of %#llx (the paired pixel shader reads no others; DM_VK_MESH_EMU_TRIM=0 turns it off)", (unsigned long long)s->key, (unsigned long long)keep, (unsigned long long)locs); }
+    return v ? v : vka_memu_cs_of(s, gl);
+}
+uint64_t vka_memu_fs_keep(vka_shader *fs) {
+    if (!fs || !fs->e) return VKA_MEMU_KEEP_ALL;
+    static struct { uint64_t key, keep; } map[1024];   // (by the shader's key; open addressing; a full map just recomputes)
+    uint64_t k = fs->key ? fs->key : 1; uint32_t h = (uint32_t)(k ^ k >> 29) & 1023;
+    pthread_mutex_lock(&g_mu);
+    for (int j = 0; j < 8; j++) { uint32_t i = (h + j) & 1023; if (map[i].key == k) { uint64_t r = map[i].keep; pthread_mutex_unlock(&g_mu); return r; } if (!map[i].key) break; }
+    pthread_mutex_unlock(&g_mu);
+    char err[128]; size_t nb = 0; uint64_t in = 0;
+    uint32_t *w = vka_shader_memu_words(fs, &nb, err, sizeof err);
+    int known = w && vka_memu_fs_input_locs(w, nb / 4, &in);
+    free(w);
+    uint64_t r = known ? in : VKA_MEMU_KEEP_ALL;
+    pthread_mutex_lock(&g_mu);
+    for (int j = 0; j < 8; j++) { uint32_t i = (h + j) & 1023; if (!map[i].key || map[i].key == k) { map[i].key = k; map[i].keep = r; break; } }
+    pthread_mutex_unlock(&g_mu);
+    return r;
+}
 vka_shader *vka_memu_cs_of(vka_shader *s, int gl) {
     vka_memu_sh *d = vka_memu_of(s); if (!d) return NULL;
     gl = gl && (s->e->flags & DMSH_VK_F_GL_DEPTH) ? 1 : 0;
@@ -70,7 +120,7 @@ vka_shader *vka_memu_cs_of(vka_shader *s, int gl) {
     char err[256] = ""; size_t nb = 0, fn = 0, on = 0;
     uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
     uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
-    uint32_t *o = w ? vka_memu_cs(fz ? fz : w, fz ? fn : nb / 4, &on, err, sizeof err) : NULL;
+    uint32_t *o = w ? vka_memu_cs(fz ? fz : w, fz ? fn : nb / 4, VKA_MEMU_KEEP_ALL, &on, err, sizeof err) : NULL;
     VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
     free(w); free(fz); free(o);
     if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form not made (%s); its draws are skipped", stage_name(s->e->stage), (unsigned long long)s->key, err[0] ? err : "vkCreateShaderModule failed"); return NULL; }

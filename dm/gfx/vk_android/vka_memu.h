@@ -15,12 +15,19 @@ typedef struct vka_memu_sh {
     uint32_t nsb;                    // its storage buffer descriptors (with the emulation's two: within maxPerStageDescriptorStorageBuffers)
     dmsh_vk_entry ce, ve;            // the entries of its compute form (the stage compute) and of its vertex shader (no binding)
     struct vka_shader *cs[2], *vs;
+    struct { uint64_t keep; struct vka_shader *s; } trim[2][8];   // compute forms trimmed to the locations a pixel shader reads (vka_memu_cs_keep), by GL depth
+    int ntrim[2];
 } vka_memu_sh;
 #define VKA_MEMU_KEY_CS 0x4d454d555f43535full   // a compute form's key: the shader's key XOR this (XOR VKA_MEMU_KEY_GL for GL depth): no library key
 #define VKA_MEMU_KEY_GL 0x00000000474c3130ull
 #define VKA_MEMU_KEY_VS 0x4d454d555f56535full
 vka_memu_sh *vka_memu_of(struct vka_shader *s);                 // NULL: s cannot be drawn through compute (logged)
 struct vka_shader *vka_memu_cs_of(struct vka_shader *s, int gl); // its compute form, NULL = not made (logged)
+// Its compute form storing only the user output locations in keep (DM_VK_MESH_EMU_TRIM, default on): keep covering every location it writes gives the whole form (vka_memu_cs_of).
+// Up to 8 trimmed forms per depth convention; past that, and when a trimmed one cannot be made, the whole form
+struct vka_shader *vka_memu_cs_keep(struct vka_shader *s, int gl, uint64_t keep);
+// The user input locations pixel shader fs reads (vka_memu_fs_input_locs), remembered per shader; VKA_MEMU_KEEP_ALL when it cannot tell
+uint64_t vka_memu_fs_keep(struct vka_shader *fs);
 struct vka_shader *vka_memu_vs_of(struct vka_shader *s);         // its vertex shader (a mesh shader's), NULL = not made
 struct vka_shader *vka_memu_by_key(uint64_t key);                // a compute form or vertex shader by its key (the prewarm list), NULL = none
 // 0 when the generated vertex shader vs (vka_memu_vs_of) leaves an input of pixel shader fs unwritten, a pipeline Vulkan does not allow (VUID-RuntimeSpirv-OpEntryPoint-08743;

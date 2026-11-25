@@ -125,11 +125,12 @@ int main(void) {
     vktl_cfg fix = vktl_cfg_default();                    // DM_VK_IMG_RESERVE_MB=0, DM_VK_IMG_PSI=1: the shipped policy
     vktl_cfg off = vktl_cfg_default(); off.psi = 0;       // DM_VK_IMG_PSI=0: the build before this rule, as v0.3.24 had it
 
-    // ---- the reserve: a 32nd, at least 512 MiB; on the 12 GB class an eighth while the system stalls on memory ----
+    // ---- the reserve: a 32nd, at least 512 MiB (1536 MiB from 8 GiB to the 12 GB class); on the 12 GB class an eighth while the system stalls on memory ----
     CHECK(vktl_reserve(15 * GIB, &fix, 0) == 512 * MIB && vktl_reserve(15 * GIB, &fix, 1) == 512 * MIB, "a 15 GiB phone keeps 512 MiB, pressure or not");
     CHECK(vktl_reserve(64 * GIB, &fix, 0) == 2 * GIB, "a 64 GiB machine keeps a 32nd");
-    CHECK(vktl_reserve(11 * GIB, &fix, 0) == 512 * MIB, "an 11 GiB phone at rest keeps 512 MiB (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &fix, 0) >> 20));
-    CHECK(vktl_reserve(11 * GIB, &fix, 1) == 11 * GIB / 8, "and an eighth under pressure (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &fix, 1) >> 20));
+    CHECK(vktl_reserve(11 * GIB, &fix, 0) == VKTL_LOW_RESERVE, "an 11 GiB phone at rest keeps the class floor, 1536 MiB (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &fix, 0) >> 20));
+    CHECK(vktl_reserve(11 * GIB, &fix, 1) == VKTL_LOW_RESERVE, "and the floor under pressure too, being above its eighth (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &fix, 1) >> 20));
+    CHECK(vktl_reserve(7 * GIB, &fix, 0) == 512 * MIB && vktl_reserve(8 * GIB, &fix, 0) == VKTL_LOW_RESERVE, "the floor starts at 8 GiB: a 7 GiB phone keeps 512 MiB");
     CHECK(vktl_reserve(12 * GIB, &fix, 1) == 12 * GIB / 8 && vktl_reserve(12 * GIB + MIB, &fix, 1) == 512 * MIB, "12 GiB is the class's edge");
     vktl_cfg pin = vktl_cfg_default(); pin.mb = 800;
     CHECK(vktl_reserve(11 * GIB, &pin, 0) == 800 * MIB && vktl_reserve(11 * GIB, &pin, 1) == 800 * MIB, "DM_VK_IMG_RESERVE_MB replaces the rule, pressure or not");
@@ -151,8 +152,8 @@ int main(void) {
     // The S24+ as it measured (MemTotal 11,203 MiB, MemAvailable 2,116 MiB, images 96 MiB): the eighth reserve alone takes 888 MiB of the cache's headroom
     vktl_in s24 = {.mem_total = 11203 * MIB, .mem_avail = 2116 * MIB, .img_bytes = 96 * MIB};
     CHECK(vktl_limit(&s24, &off, 0) == 96 * MIB + 2116 * MIB - 11203 * MIB / 8, "the build that regressed leaves %llu MiB for the images", (unsigned long long)(vktl_limit(&s24, &off, 0) >> 20));
-    CHECK(vktl_limit(&s24, &fix, 0) == 96 * MIB + 2116 * MIB - 512 * MIB, "at rest the fix keeps 512 MiB and the images get the headroom (%llu MiB)", (unsigned long long)(vktl_limit(&s24, &fix, 0) >> 20));
-    CHECK(vktl_limit(&s24, &fix, 1) == vktl_limit(&s24, &off, 0), "and under pressure it is the eighth, i.e. that build's limit (%llu MiB)", (unsigned long long)(vktl_limit(&s24, &fix, 1) >> 20));
+    CHECK(vktl_limit(&s24, &fix, 0) == 96 * MIB + 2116 * MIB - VKTL_LOW_RESERVE, "at rest the class floor keeps 1536 MiB and the images get the headroom (%llu MiB)", (unsigned long long)(vktl_limit(&s24, &fix, 0) >> 20));
+    CHECK(vktl_limit(&s24, &fix, 1) == 96 * MIB + 2116 * MIB - VKTL_LOW_RESERVE, "and under pressure the floor, above the eighth (%llu MiB)", (unsigned long long)(vktl_limit(&s24, &fix, 1) >> 20));
 
     // ---- the pressure policy's hysteresis: enter at hold, leave only under ease and with the larger reserve's worth of RAM free again ----
     vktl_psi st = {0};
@@ -179,21 +180,21 @@ int main(void) {
 
     // ---- the pressure term: hold, then an eighth of what is not the working set back, never under the working set or the floor ----
     vktl_in w = {.mem_total = 11 * GIB, .mem_avail = 4 * GIB, .img_bytes = 2 * GIB, .ws_bytes = 1 * GIB, .psi_some10 = 20.0};
-    CHECK(vktl_limit(&w, &fix, 0) == 2 * GIB + 4 * GIB - 512 * MIB, "not pressed: the RAM rule (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 0) >> 20));
-    CHECK(vktl_limit(&w, &fix, 1) == 2 * GIB + 4 * GIB - 11 * GIB / 8, "pressed: the same rule with the eighth's reserve, which is the cap on growth (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 1) >> 20));
-    CHECK(vktl_limit(&w, &fix, 1) == vktl_limit(&w, &off, 0), "which is the build before this rule, at the same state");
+    CHECK(vktl_limit(&w, &fix, 0) == 2 * GIB + 4 * GIB - VKTL_LOW_RESERVE, "not pressed: the RAM rule (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 0) >> 20));
+    CHECK(vktl_limit(&w, &fix, 1) == 2 * GIB + 4 * GIB - VKTL_LOW_RESERVE, "pressed: the same rule with the eighth's reserve, which is the cap on growth (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 1) >> 20));
+    CHECK(vktl_limit(&w, &fix, 1) <= vktl_limit(&w, &off, 0), "never more headroom than the build before this rule, at the same state");
     vktl_in just = w; just.psi_some10 = VKTL_PSI_SHRINK - 0.1;
-    CHECK(vktl_limit(&just, &fix, 1) == 2 * GIB + 4 * GIB - 11 * GIB / 8, "under the shrink mark it holds and gives nothing back");
+    CHECK(vktl_limit(&just, &fix, 1) == 2 * GIB + 4 * GIB - VKTL_LOW_RESERVE, "under the shrink mark it holds and gives nothing back");
     w.psi_some10 = VKTL_PSI_SHRINK;
     CHECK(vktl_limit(&w, &fix, 1) == 2 * GIB - (2 * GIB - 1 * GIB) / VKTL_PSI_STEP, "past the shrink mark: an eighth of what is not the working set (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 1) >> 20));
     w.psi_some10 = 90.0; w.ws_bytes = 2 * GIB;
-    CHECK(vktl_limit(&w, &fix, 1) == 2 * GIB + 4 * GIB - 11 * GIB / 8, "a working set that is all of it: nothing taken back (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 1) >> 20));
+    CHECK(vktl_limit(&w, &fix, 1) == 2 * GIB + 4 * GIB - VKTL_LOW_RESERVE, "a working set that is all of it: nothing taken back (%llu MiB)", (unsigned long long)(vktl_limit(&w, &fix, 1) >> 20));
     vktl_in small = {.mem_total = 11 * GIB, .mem_avail = 4 * GIB, .img_bytes = 300 * MIB, .ws_bytes = 200 * MIB, .psi_some10 = 90.0};
     CHECK(vktl_limit(&small, &fix, 1) == VKTL_FLOOR, "pressure never goes under the floor");
     vktl_in wk = {.mem_total = 11 * GIB, .mem_avail = 700 * MIB, .img_bytes = 2 * GIB, .ws_bytes = 512 * MIB, .psi_some10 = 40.0};
     CHECK(vktl_limit(&wk, &fix, 1) == 2 * GIB - (2 * GIB - 512 * MIB) / VKTL_PSI_STEP, "less available than the reserve: the policy still takes back what is not the working set (%llu MiB)", (unsigned long long)(vktl_limit(&wk, &fix, 1) >> 20));
     vktl_in p4 = w; p4.psi_some10 = -1;
-    CHECK(vktl_limit(&p4, &fix, 0) == 2 * GIB + 4 * GIB - 512 * MIB && vktl_limit(&p4, &fix, 1) == vktl_limit(&p4, &off, 0), "pressure not known: the RAM rule, and no term");
+    CHECK(vktl_limit(&p4, &fix, 0) == 2 * GIB + 4 * GIB - VKTL_LOW_RESERVE && vktl_limit(&p4, &fix, 1) <= vktl_limit(&p4, &off, 0), "pressure not known: the RAM rule, and no term");
     // v0.3.1's own shape (limit_031), the regression's: a 5 percent hold at what it holds, an eighth of everything past 15
     vktl_in v1 = {.mem_total = 11 * GIB, .mem_avail = 4 * GIB, .img_bytes = 2 * GIB, .ws_bytes = 1 * GIB, .psi_some10 = 1.0};
     CHECK(limit_031(&v1) == 2 * GIB + 4 * GIB - 11 * GIB / 8, "v0.3.1, light pressure: the RAM rule with the eighth (%llu MiB)", (unsigned long long)(limit_031(&v1) >> 20));
@@ -201,7 +202,7 @@ int main(void) {
     v1.psi_some10 = 40.0; CHECK(limit_031(&v1) == 2 * GIB - 2 * GIB / 8, "past the shrink mark: an eighth of everything, working set or not");
     v1.psi_some10 = 20.0;
     CHECK(limit_031(&v1) == 2 * GIB - 2 * GIB / 8, "between 15 and 25 percent v0.3.1 already takes an eighth of everything back (%llu MiB)", (unsigned long long)(limit_031(&v1) >> 20));
-    CHECK(vktl_limit(&v1, &fix, 1) == 2 * GIB + 4 * GIB - 11 * GIB / 8, "and the fix only holds there: its shrink mark is 25 (%llu MiB)", (unsigned long long)(vktl_limit(&v1, &fix, 1) >> 20));
+    CHECK(vktl_limit(&v1, &fix, 1) == 2 * GIB + 4 * GIB - VKTL_LOW_RESERVE, "and the fix only holds there: its shrink mark is 25 (%llu MiB)", (unsigned long long)(vktl_limit(&v1, &fix, 1) >> 20));
 
     // ---- the prune target: a 16th's margin normally, none while pressed (it is what turned the hold into a storm), never under the working set ----
     CHECK(vktl_target(1536 * MIB, 0, &fix, 0) == 1536 * MIB - 1536 * MIB / 16, "no pressure: a 16th's margin");
@@ -323,18 +324,18 @@ int main(void) {
     // ---- RAM saver (DM_VK_RAM_SAVER): the reserve is NOT raised (a permanent eighth starved the cache on low-MemAvailable phones); a ceiling of a quarter of MemTotal, never under the working set or the floor ----
     { vktl_cfg sv = vktl_cfg_default(); sv.saver = 1;
       CHECK(vktl_reserve(11 * GIB, &sv, 0) == vktl_reserve(11 * GIB, &fix, 0) && vktl_reserve(24 * GIB, &sv, 0) == vktl_reserve(24 * GIB, &fix, 0), "the saver leaves the reserve as it is, at rest");
-      CHECK(vktl_reserve(11 * GIB, &sv, 1) == 11 * GIB / 8, "and the pressure rule still raises it to an eighth while the system stalls");
+      CHECK(vktl_reserve(11 * GIB, &sv, 1) == VKTL_LOW_RESERVE, "and the pressure rule keeps the class floor while the system stalls");
       CHECK(vktl_reserve(2 * GIB, &sv, 0) == 512 * MIB && vktl_reserve(11 * GIB, &pin, 0) == 800 * MIB, "never under the 32nd's floor; DM_VK_IMG_RESERVE_MB still wins");
       sv.mb = 800; CHECK(vktl_reserve(11 * GIB, &sv, 0) == 800 * MIB, "a pinned reserve wins over the saver"); sv.mb = 0;
       vktl_in big = {.mem_total = 11 * GIB, .mem_avail = 6 * GIB, .img_bytes = 1 * GIB, .ws_bytes = 1 * GIB};
-      CHECK(vktl_limit(&big, &fix, 0) == 1 * GIB + 6 * GIB - 512 * MIB, "without the saver the RAM rule gives %llu MiB", (unsigned long long)(vktl_limit(&big, &fix, 0) >> 20));
+      CHECK(vktl_limit(&big, &fix, 0) == 1 * GIB + 6 * GIB - VKTL_LOW_RESERVE, "without the saver the RAM rule gives %llu MiB", (unsigned long long)(vktl_limit(&big, &fix, 0) >> 20));
       CHECK(vktl_limit(&big, &sv, 0) == 11 * GIB / 4, "the saver caps it at a quarter of MemTotal (%llu MiB)", (unsigned long long)(vktl_limit(&big, &sv, 0) >> 20));
       vktl_in w = big; w.ws_bytes = 4 * GIB; w.img_bytes = 4 * GIB; w.mem_avail = 8 * GIB;
       CHECK(vktl_limit(&w, &sv, 0) == 4 * GIB, "a working set over the quarter is the ceiling (%llu MiB)", (unsigned long long)(vktl_limit(&w, &sv, 0) >> 20));
       vktl_in sm = {.mem_total = 1 * GIB, .mem_avail = 900 * MIB, .img_bytes = 600 * MIB}; CHECK(vktl_limit(&sm, &sv, 0) >= VKTL_FLOOR, "never under the floor");
       vktl_in nk = {.heap_size = 12 * GIB}; CHECK(vktl_limit(&nk, &sv, 0) == 6 * GIB && vktl_saver_cap(&sv, 0, 0) == 0 && vktl_saver_cap(&fix, 11 * GIB, 0) == 0, "no cap without MemTotal or without the switch");
       vktl_in tight = {.mem_total = 11 * GIB, .mem_avail = 2 * GIB, .img_bytes = 1 * GIB, .ws_bytes = 1 * GIB};
-      CHECK(vktl_limit(&tight, &sv, 0) == 1 * GIB + 2 * GIB - 512 * MIB, "when RAM is the smaller figure it still decides (%llu MiB)", (unsigned long long)(vktl_limit(&tight, &sv, 0) >> 20));
+      CHECK(vktl_limit(&tight, &sv, 0) == 1 * GIB + 2 * GIB - VKTL_LOW_RESERVE, "when RAM is the smaller figure it still decides (%llu MiB)", (unsigned long long)(vktl_limit(&tight, &sv, 0) >> 20));
       // Strong (DM_VK_RAM_SAVER=2): a sixth of MemTotal, the same floors
       vktl_cfg st = sv; st.saver = 2;
       CHECK(vktl_limit(&big, &st, 0) == 11 * GIB / 6, "strong caps it at a sixth of MemTotal (%llu MiB)", (unsigned long long)(vktl_limit(&big, &st, 0) >> 20));

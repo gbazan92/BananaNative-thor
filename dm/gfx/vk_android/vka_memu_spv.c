@@ -303,7 +303,7 @@ static void fn_endif(fn_t *f, uint32_t mg) { INS(f->F, OpBranch, mg); INS(f->F, 
 
 // ---------- Task / mesh as compute ----------
 typedef struct { uint32_t var; uint32_t idx[6]; int n; } chain_t;
-uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn) {
+uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_nw, char *err, size_t errn) {
     mod_t m; bld_t B; memset(&B, 0, sizeof B); sb_t A = {0}, F = {0}, O = {0};
     chain_t *ch = NULL; uint32_t *oid = NULL;   // oid: per id, 1 + the output it is (an output variable or a chain into one), 0 none
     uint8_t *wgch = NULL;   // per id: a chain into the workgroup ID variable (retyped as Private)
@@ -442,6 +442,10 @@ uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, size_t *out_nw, char *err, s
         if (op == OpEmitMeshTasksEXT) { uint32_t r = B.next++; INS(&O, OpFunctionCall, B.t_void, r, task_out, x[1]); INS(&O, OpReturn); continue; }
         if (op == OpStore && len >= 3 && x[1] < m.bound && oid[x[1]]) {
             const outvar *o = &ov[oid[x[1]] - 1];
+            if ((o->kind == K_VLOC || o->kind == K_PLOC) && keep != VKA_MEMU_KEEP_ALL) {   // a location the paired pixel shader does not read: no store
+                int32_t lo = m.loc[o->id];
+                if (lo >= 0 && lo < 64 && !(keep >> lo & 1)) continue;
+            }
             chain_t c = ch[x[1]];
             if (!c.var || c.n < 1) FAIL("a store into a whole output");
             fn_t f = {&B, &O};
