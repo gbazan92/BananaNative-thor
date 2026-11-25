@@ -131,6 +131,9 @@ int main(void) {
     CHECK(vktl_reserve(11 * GIB, &fix, 0) == VKTL_LOW_RESERVE, "an 11 GiB phone at rest keeps the class floor, 1536 MiB (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &fix, 0) >> 20));
     CHECK(vktl_reserve(11 * GIB, &fix, 1) == VKTL_LOW_RESERVE, "and the floor under pressure too, being above its eighth (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &fix, 1) >> 20));
     CHECK(vktl_reserve(7 * GIB, &fix, 0) == 512 * MIB && vktl_reserve(8 * GIB, &fix, 0) == VKTL_LOW_RESERVE, "the floor starts at 8 GiB: a 7 GiB phone keeps 512 MiB");
+    { vktl_cfg nf = vktl_cfg_default(); nf.low_floor = 0;   // DM_VK_IMG_LOW_FLOOR=0: upstream's rule, a 32nd and at least 512 MiB, an eighth under pressure
+      CHECK(vktl_reserve(11 * GIB, &nf, 0) == 512 * MIB, "without the class floor an 11 GiB phone at rest keeps 512 MiB (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &nf, 0) >> 20));
+      CHECK(vktl_reserve(11 * GIB, &nf, 1) == 11 * GIB / 8, "and an eighth under pressure (%llu MiB)", (unsigned long long)(vktl_reserve(11 * GIB, &nf, 1) >> 20)); }
     CHECK(vktl_reserve(12 * GIB, &fix, 1) == 12 * GIB / 8 && vktl_reserve(12 * GIB + MIB, &fix, 1) == 512 * MIB, "12 GiB is the class's edge");
     vktl_cfg pin = vktl_cfg_default(); pin.mb = 800;
     CHECK(vktl_reserve(11 * GIB, &pin, 0) == 800 * MIB && vktl_reserve(11 * GIB, &pin, 1) == 800 * MIB, "DM_VK_IMG_RESERVE_MB replaces the rule, pressure or not");

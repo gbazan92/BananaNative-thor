@@ -45,8 +45,8 @@ typedef struct {
 enum { VKTL_PSI_STEP = 8 };          // give back at most an eighth of what is not the working set in one update
 
 // The switches: DM_VK_IMG_RESERVE_MB picks the RAM reserve's rule, DM_VK_IMG_PSI the pressure policy, and the three marks the policy's thresholds
-typedef struct { int mb; int psi; double hold, ease, shrink; int saver; } vktl_cfg;   // saver: DM_VK_RAM_SAVER (Game settings > RAM saver: 1; Strong: 2), below
-static inline vktl_cfg vktl_cfg_default(void) { vktl_cfg c = {0, 1, VKTL_PSI_HOLD, VKTL_PSI_EASE, VKTL_PSI_SHRINK, 0}; return c; }
+typedef struct { int mb; int psi; double hold, ease, shrink; int saver; int low_floor; } vktl_cfg;   // saver: DM_VK_RAM_SAVER (Game settings > RAM saver: 1; Strong: 2), below; low_floor: DM_VK_IMG_LOW_FLOOR (the 8-12 GB class floor, VKTL_LOW_RESERVE)
+static inline vktl_cfg vktl_cfg_default(void) { vktl_cfg c = {0, 1, VKTL_PSI_HOLD, VKTL_PSI_EASE, VKTL_PSI_SHRINK, 0, 1}; return c; }
 // The values an env switch gave, made safe: a mark that is not a finite positive percent, or an ease mark at or above the hold mark, would press and ease on the same
 // reading and flap the cache at every update, so the default fills in for it (the thrashed cache is worse than the mark the player asked for). DM_VK_IMG_PSI has two
 // policies, 0 and 1, and anything else is the default's
@@ -84,7 +84,7 @@ static inline uint64_t vktl_reserve(uint64_t mem_total, const vktl_cfg *c, int p
     // The 12 GB class keeps at least VKTL_LOW_RESERVE whether or not the system stalls: Ocarina of Time on 11 GiB phones (#443, #438) was killed by lmkd with PSI
     // some avg10 at only 7 % (under the hold mark), the limit at ~2.8 GiB against a ~0.9 GiB working set, so ~1 GiB of stale images went into the next area load.
     // 1536 MiB is the reserve players measured getting through it (DM_VK_IMG_RESERVE_MB=1536); the working set is still never evicted (vka_tex.c prune)
-    if (mem_total >= VKTL_LOW_FROM && mem_total <= VKTL_12GB && small < VKTL_LOW_RESERVE) small = VKTL_LOW_RESERVE;
+    if (c->low_floor && mem_total >= VKTL_LOW_FROM && mem_total <= VKTL_12GB && small < VKTL_LOW_RESERVE) small = VKTL_LOW_RESERVE;   // (DM_VK_IMG_LOW_FLOOR=0: upstream's rule)
     return small;
 }
 
