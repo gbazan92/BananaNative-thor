@@ -12,6 +12,8 @@
 #include "vka_remap_probe.h"
 #include "vka_tlsig.h"
 #include "vka_auto.h"
+#include "vka_pskey.h"
+#include <pthread.h>
 _Static_assert(VKA_DRV_QCOM == VK_DRIVER_ID_QUALCOMM_PROPRIETARY && VKA_DRV_TURNIP == VK_DRIVER_ID_MESA_TURNIP, "vka_auto.h driver IDs");
 
 // One "[auto] KEY=value because driver_id=N (name)" line for each automatic default by driver this device takes (vka_auto.h), once per run at device creation; a switch
@@ -95,18 +97,80 @@ uint64_t vka_fp_host(const char *who) {
 }
 // The calls of vk.* that compile go through these, so they compile with the host's FPCR on whatever thread calls them (the replay, presents, the NaN scan, NDSR,
 // a replay run inline on the game's thread), and the caller's FPCR is put back afterwards
+// The pipeline store's registry (vka_pskey.h's resolver, vka_psreg_get): what each shader module, descriptor set layout and pipeline layout handle names, as a
+// content hash taken when it is made (a module: its SPIR-V as the driver gets it; a layout: its parts, sets by their own hashes). A handle made from a structure the
+// hash does not cover is not registered, and a pipeline that names it is made without the store. A handle the driver reuses after a destroy is registered again
+static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { uint64_t k, v; } reg_ent;
+static reg_ent *g_reg; static uint32_t g_reg_cap, g_reg_n;
+static uint64_t reg_key(int kind, uint64_t h) { return h ^ ((uint64_t)kind << 62); }
+static reg_ent *reg_slot(uint64_t k) { uint32_t m = g_reg_cap - 1, i = (uint32_t)(k * 0x9e3779b97f4a7c15ull >> 32) & m; while (g_reg[i].k && g_reg[i].k != k) i = (i + 1) & m; return &g_reg[i]; }
+static void reg_put(int kind, uint64_t h, uint64_t v) {
+    if (!h || !v) return;
+    pthread_mutex_lock(&g_reg_mu);
+    if ((g_reg_n + 1) * 2 > g_reg_cap) {
+        uint32_t oc = g_reg_cap; reg_ent *ot = g_reg, *nt = calloc(oc ? oc * 2 : 4096, sizeof *nt);
+        if (nt) { g_reg = nt; g_reg_cap = oc ? oc * 2 : 4096; g_reg_n = 0; for (uint32_t i = 0; i < oc; i++) if (ot[i].k) { *reg_slot(ot[i].k) = ot[i]; g_reg_n++; } free(ot); }
+    }
+    if (g_reg_cap) { uint64_t k = reg_key(kind, h); reg_ent *e = reg_slot(k); if (!e->k) g_reg_n++; e->k = k; e->v = v; }
+    pthread_mutex_unlock(&g_reg_mu);
+}
+uint64_t vka_psreg_get(int kind, uint64_t h) {
+    pthread_mutex_lock(&g_reg_mu);
+    uint64_t v = 0; if (g_reg_cap && h) { reg_ent *e = reg_slot(reg_key(kind, h)); if (e->k) v = e->v; }
+    pthread_mutex_unlock(&g_reg_mu);
+    return v;
+}
+enum { REG_DSL = 3 };   // (after vka_pskey.h's VKPSK_MODULE and VKPSK_LAYOUT)
 static PFN_vkCreateShaderModule g_csm; static PFN_vkCreateGraphicsPipelines g_cgp; static PFN_vkCreateComputePipelines g_ccp;
+static PFN_vkCreateDescriptorSetLayout g_cdsl; static PFN_vkCreatePipelineLayout g_cpl;
 static VkResult VKAPI_CALL fp_csm(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
-    uint64_t f = vka_fp_host(NULL); VkResult r = g_csm(d, ci, a, m); vka_fp_back(f); return r; }
+    uint64_t f = vka_fp_host(NULL); VkResult r = g_csm(d, ci, a, m); vka_fp_back(f);
+    if (!r && !ci->pNext) reg_put(VKPSK_MODULE, (uint64_t)(uintptr_t)*m, vkpsk_bytes(ci->pCode, ci->codeSize));
+    return r; }
+static VkResult VKAPI_CALL ps_cdsl(VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *l) {
+    VkResult r = g_cdsl(d, ci, a, l);
+    if (r) return r;
+    vkpsk k = {1469598103934665603ull, 0, NULL, NULL};
+    vkpsk_u32(&k, 0x44534c31); vkpsk_u32(&k, ci->flags); vkpsk_u32(&k, ci->bindingCount);
+    for (uint32_t i = 0; i < ci->bindingCount; i++) { const VkDescriptorSetLayoutBinding *b = &ci->pBindings[i];
+        vkpsk_u32(&k, b->binding); vkpsk_u32(&k, b->descriptorType); vkpsk_u32(&k, b->descriptorCount); vkpsk_u32(&k, b->stageFlags); vkpsk_u32(&k, b->pImmutableSamplers != NULL); }
+    for (const VkBaseInStructure *n = ci->pNext; n; n = n->pNext) {
+        if (n->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) { k.bad = 1; break; }
+        const VkDescriptorSetLayoutBindingFlagsCreateInfo *bf = (const void *)n;
+        vkpsk_u32(&k, bf->bindingCount); for (uint32_t i = 0; i < bf->bindingCount; i++) vkpsk_u32(&k, bf->pBindingFlags[i]);
+    }
+    if (!k.bad) reg_put(REG_DSL, (uint64_t)(uintptr_t)*l, k.h | 1);
+    return r;
+}
+static VkResult VKAPI_CALL ps_cpl(VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *l) {
+    VkResult r = g_cpl(d, ci, a, l);
+    if (r) return r;
+    vkpsk k = {1469598103934665603ull, 0, NULL, NULL};
+    vkpsk_u32(&k, 0x504c4131); vkpsk_u32(&k, ci->flags); vkpsk_u32(&k, ci->setLayoutCount);
+    for (uint32_t i = 0; i < ci->setLayoutCount; i++) { uint64_t s = ci->pSetLayouts[i] ? vka_psreg_get(REG_DSL, (uint64_t)(uintptr_t)ci->pSetLayouts[i]) : 0x6e756c6c; if (!s) k.bad = 1; vkpsk_u64(&k, s); }
+    vkpsk_u32(&k, ci->pushConstantRangeCount);
+    for (uint32_t i = 0; i < ci->pushConstantRangeCount; i++) { vkpsk_u32(&k, ci->pPushConstantRanges[i].stageFlags); vkpsk_u32(&k, ci->pPushConstantRanges[i].offset); vkpsk_u32(&k, ci->pPushConstantRanges[i].size); }
+    if (ci->pNext) k.bad = 1;
+    if (!k.bad) reg_put(VKPSK_LAYOUT, (uint64_t)(uintptr_t)*l, k.h | 1);
+    return r;
+}
+// A pipeline made with the session cache goes through the store (vka_pso.c vka_pstore_gfx): one pipeline at a time, each with a small cache of its own
 static VkResult VKAPI_CALL fp_cgp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
-    uint64_t f = vka_fp_host(NULL); VkResult r = g_cgp(d, c, n, ci, a, p); vka_fp_back(f); return r; }
+    uint64_t f = vka_fp_host(NULL);
+    VkResult r = c && n == 1 && c == vka_pstore_cache() ? vka_pstore_gfx(ci, a, p, g_cgp) : g_cgp(d, c, n, ci, a, p);
+    vka_fp_back(f); return r; }
 static VkResult VKAPI_CALL fp_ccp(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
-    uint64_t f = vka_fp_host(NULL); VkResult r = g_ccp(d, c, n, ci, a, p); vka_fp_back(f); return r; }
+    uint64_t f = vka_fp_host(NULL);
+    VkResult r = c && n == 1 && c == vka_pstore_cache() ? vka_pstore_compute(ci, a, p, g_ccp) : g_ccp(d, c, n, ci, a, p);
+    vka_fp_back(f); return r; }
 static void fp_wrap_compiles(void) {
-    if (vka_fp_guest()) return;
+    if (vka_fp_guest()) return;   // (DM_VK_GUEST_FPCR=1 keeps no pipeline file, so no store either)
     if ((g_csm = vk.vkCreateShaderModule)) vk.vkCreateShaderModule = fp_csm;
     if ((g_cgp = vk.vkCreateGraphicsPipelines)) vk.vkCreateGraphicsPipelines = fp_cgp;
     if ((g_ccp = vk.vkCreateComputePipelines)) vk.vkCreateComputePipelines = fp_ccp;
+    if ((g_cdsl = vk.vkCreateDescriptorSetLayout)) vk.vkCreateDescriptorSetLayout = ps_cdsl;
+    if ((g_cpl = vk.vkCreatePipelineLayout)) vk.vkCreatePipelineLayout = ps_cpl;
 }
 static int init_once(void) {
     void *lib = vka_driver_open();   // DM_VK_DRIVER: a custom driver through libadrenotools (vka_driver.c); NULL = the system's

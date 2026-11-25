@@ -11,6 +11,8 @@
 #include "vka_psogate.h"
 #include "vka_pwbusy.h"
 #include "vka_pccap.h"
+#include "vka_pstore.h"
+#include "vka_pskey.h"
 #include "vk_prewarm_seed.h"   // the profile's seed list (dm/games/<id>/vk_prewarm.bin; dm/games/game.py seed): dm_vk_prewarm_seed, dm_vk_prewarm_seed_len (0: none)
 #include "../nvn/nvn_mtl.h"
 #include <stdlib.h>
@@ -167,6 +169,10 @@ static void *saver_main(void *a);
 static pthread_mutex_t g_save_mu = PTHREAD_MUTEX_INITIALIZER;   // one save at a time (the saver thread, a forced save)
 static pthread_mutex_t g_sv_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_sv_cv = PTHREAD_COND_INITIALIZER; static int g_sv_want, g_sv_up;
 static int g_pc_capped;   // the cache file was over its size cap (vka_pccap.h): this run started empty, and pw_load leaves the earlier runs' prewarm list out
+// The pipeline store (vka_pstore.h; DM_VK_PSTORE, default on): with it, g_pc starts empty and is only the sign vka_dev.c's wrappers know a store pipeline by; each
+// pipeline is made with a small cache of its own from the store (vka_pstore_gfx), and the whole-cache file is neither read nor written
+static vkps g_ps; static int g_ps_on; static char g_ps_dir[1100];
+static _Atomic uint64_t g_ps_hit, g_ps_miss, g_ps_again, g_ps_same, g_ps_nokey, g_ps_fail, g_ps_put, g_ps_ns;
 static uint64_t pc_mem_total(void) {   // /proc/meminfo MemTotal in bytes (0 = not known)
     char buf[2048]; uint64_t kb = 0; int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) { ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; const char *p = strstr(buf, "MemTotal:"); if (p) kb = strtoull(p + 9, NULL, 10); } }
@@ -195,8 +201,18 @@ static void pc_open_once(void) {
         vka_pwlist_name(g_pw_path, sizeof g_pw_path, dir, vka_driver_tag());
         snprintf(g_pw_shared, sizeof g_pw_shared, "%s/" VKA_PWLIST_SHARED, dir);   // (every driver's list before 2026-11-18: pw_load takes it once)
     }
+    // The store, in a folder beside the whole-cache file (<file>.d): opened here, so the file is not read. DM_VK_PSTORE=0 reads the file as before
+    if (g_pc_path[0] && VKA_ENV("DM_VK_PSTORE", 1)) {
+        snprintf(g_ps_dir, sizeof g_ps_dir, "%s.d", g_pc_path);
+        int mb = VKA_ENV("DM_VK_PSTORE_MB", 512);
+        if (vkps_open(&g_ps, g_ps_dir, V.props.pipelineCacheUUID, mb > 0 ? (uint64_t)mb << 20 : 0)) {
+            g_ps_on = 1;
+            VLOG("pipeline store %s: %u pipelines, %.1f MB on disk, budget %d MiB (DM_VK_PSTORE_MB); each pipeline is read when it is made, the whole-cache file is not read "
+                 "(DM_VK_PSTORE=0 reads it)", g_ps_dir, vkps_count(&g_ps), vkps_bytes(&g_ps) / 1e6, mb);
+        } else VRED("pipeline store %s cannot be opened (errno %d): the whole-cache file is used", g_ps_dir, errno);
+    }
     void *data = NULL; size_t n = 0;
-    FILE *f = g_pc_path[0] ? fopen(g_pc_path, "rb") : NULL;
+    FILE *f = g_pc_path[0] && !g_ps_on ? fopen(g_pc_path, "rb") : NULL;
     if (f) {
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz > 32 && (data = malloc((size_t)sz)) && fread(data, 1, (size_t)sz, f) == (size_t)sz) n = (size_t)sz;
@@ -259,6 +275,86 @@ static void pc_open_once(void) {
     if (!pthread_create(&th, NULL, saver_main, NULL)) { pthread_detach(th); g_sv_up = 1; }
     pw_start();
 }
+// The store's side of vka_dev.c's compile wrappers. A pipeline with a key is made with a cache of its own: created from the stored blob when there is one, empty
+// when not; after the make, a blob is put when the driver compiled (no stored blob, or one the driver did not take: creation feedback without
+// APPLICATION_PIPELINE_CACHE_HIT, a key that matched other contents or a blob of a driver that changed under the same UUID). A pipeline without a key
+// (vka_pskey.h) is made with the session cache g_pc, which keeps it for this run only
+VkPipelineCache vka_pstore_cache(void) { return g_ps_on ? g_pc : VK_NULL_HANDLE; }
+static uint64_t ps_res(void *ctx, int kind, uint64_t h) { (void)ctx; return vka_psreg_get(kind, h); }
+static VkResult ps_make(uint64_t key, int gfx, const void *ci0, const VkAllocationCallbacks *a, VkPipeline *p, void *real) {
+    PFN_vkCreateGraphicsPipelines rg = (PFN_vkCreateGraphicsPipelines)real; PFN_vkCreateComputePipelines rc = (PFN_vkCreateComputePipelines)real;
+    uint64_t t0 = now_ns();
+    void *blob = NULL; size_t n = 0;
+    int had = vkps_get(&g_ps, key, &blob, &n);
+    VkPipelineCacheCreateInfo cci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = had ? n : 0, .pInitialData = had ? blob : NULL};
+    VkPipelineCache c = VK_NULL_HANDLE;
+    VkResult cr = vk.vkCreatePipelineCache(V.dev, &cci, NULL, &c);
+    if (cr && had) { cci.initialDataSize = 0; cci.pInitialData = NULL; had = 0; cr = vk.vkCreatePipelineCache(V.dev, &cci, NULL, &c); }   // (a blob the driver refuses: compiled again)
+    atomic_fetch_add(&g_ps_ns, now_ns() - t0);
+    if (cr) { free(blob); atomic_fetch_add(&g_ps_nokey, 1); return gfx ? rg(V.dev, g_pc, 1, ci0, a, p) : rc(V.dev, g_pc, 1, ci0, a, p); }
+    // creation feedback says whether the driver took the blob: the caller's own when it asked for one, else ours
+    const VkPipelineCreationFeedback *got = NULL;
+    for (const VkBaseInStructure *s = ((const VkBaseInStructure *)ci0)->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) got = ((const VkPipelineCreationFeedbackCreateInfo *)s)->pPipelineCreationFeedback;
+    VkPipelineCreationFeedback own = {0};
+    VkPipelineCreationFeedbackCreateInfo fbi = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pPipelineCreationFeedback = &own};
+    VkGraphicsPipelineCreateInfo gc; VkComputePipelineCreateInfo cc; const void *ci = ci0;
+    if (!got) {
+        if (gfx) { gc = *(const VkGraphicsPipelineCreateInfo *)ci0; fbi.pNext = gc.pNext; gc.pNext = &fbi; ci = &gc; }
+        else { cc = *(const VkComputePipelineCreateInfo *)ci0; fbi.pNext = cc.pNext; cc.pNext = &fbi; ci = &cc; }
+        got = &own;
+    }
+    uint64_t tc = now_ns();
+    VkResult r = gfx ? rg(V.dev, c, 1, ci, a, p) : rc(V.dev, c, 1, ci, a, p);
+    uint64_t t1 = now_ns();
+    // Whether the driver took the blob. Turnip sets only VALID in creation feedback, never APPLICATION_PIPELINE_CACHE_HIT, for a pipeline it makes from the blob in
+    // well under a millisecond (DM_VK_PSTORE_CHECK, 2026-11-25), so feedback alone counted every stored pipeline as compiled again and put it again: the store grew
+    // 148 -> 298 MB in one run. Taken: the hit bit, or made within DM_VK_PSTORE_HIT_MS (default 20; a compile takes tens to hundreds of milliseconds)
+    static int hit_ms = -1; if (hit_ms < 0) hit_ms = VKA_ENV("DM_VK_PSTORE_HIT_MS", 20);
+    int took = had && ((got->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) || t1 - tc < (uint64_t)hit_ms * 1000000ull);
+    if (r == VK_SUCCESS && took) atomic_fetch_add(&g_ps_hit, 1);
+    else if (r == VK_SUCCESS) {
+        size_t q = 0; void *d = NULL; int put = 0;
+        if (!vk.vkGetPipelineCacheData(V.dev, c, &q, NULL) && q && (d = malloc(q)) && !vk.vkGetPipelineCacheData(V.dev, c, &q, d)) {
+            if (had && q == n && !memcmp(d, blob, n)) atomic_fetch_add(&g_ps_same, 1);   // the same bytes as stored: nothing to put
+            else if (vkps_put(&g_ps, key, d, q)) { atomic_fetch_add(&g_ps_put, q); put = 1; }
+        }
+        // DM_VK_PSTORE_CHECK=1: for the first 24 pipelines put, the same pipeline made again at once from the blob just put, cache only (FAIL_ON_PIPELINE_COMPILE_REQUIRED):
+        // whether a blob round-trips within a run. A blob that does here and is not taken in the next run means the key misses something that differs between runs
+        static int check = -1; static _Atomic int nchk; if (check < 0) check = VKA_ENV("DM_VK_PSTORE_CHECK", 0);
+        if (check && put && atomic_fetch_add(&nchk, 1) < 24) {
+            VkPipelineCache c2 = VK_NULL_HANDLE; VkPipelineCacheCreateInfo c2i = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = q, .pInitialData = d};
+            VkPipeline p2 = VK_NULL_HANDLE; VkResult r2 = VK_ERROR_UNKNOWN; VkPipelineCreationFeedback f2 = {0};
+            VkPipelineCreationFeedbackCreateInfo fb2 = {VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pPipelineCreationFeedback = &f2};
+            uint64_t t2 = now_ns();
+            if (!vk.vkCreatePipelineCache(V.dev, &c2i, NULL, &c2)) {
+                if (gfx) { VkGraphicsPipelineCreateInfo g2 = *(const VkGraphicsPipelineCreateInfo *)ci0; fb2.pNext = g2.pNext; g2.pNext = &fb2; g2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT; r2 = rg(V.dev, c2, 1, &g2, a, &p2); }
+                else { VkComputePipelineCreateInfo k2 = *(const VkComputePipelineCreateInfo *)ci0; fb2.pNext = k2.pNext; k2.pNext = &fb2; k2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT; r2 = rc(V.dev, c2, 1, &k2, a, &p2); }
+                if (p2) vk.vkDestroyPipeline(V.dev, p2, NULL);
+                vk.vkDestroyPipelineCache(V.dev, c2, NULL);
+            }
+            VLOG("pipeline store check: %s %016llx %s: made in %.1f ms (feedback %#x), %zu bytes put%s; made again from them: %s (feedback %#x, %.1f ms)", gfx ? "graphics" : "compute",
+                 (unsigned long long)key, had ? "over a stored blob not taken" : "new", (t1 - tc) / 1e6, got->flags, q,
+                 had ? "" : "", r2 == VK_SUCCESS ? "yes" : r2 == VK_PIPELINE_COMPILE_REQUIRED ? "no, a compile was required" : "refused", f2.flags, (now_ns() - t2) / 1e6);
+        }
+        free(d);
+        atomic_fetch_add(had ? &g_ps_again : &g_ps_miss, 1);
+    } else if (r < 0) atomic_fetch_add(&g_ps_fail, 1);
+    free(blob);
+    vk.vkDestroyPipelineCache(V.dev, c, NULL);
+    atomic_fetch_add(&g_ps_ns, now_ns() - t1);
+    return r;
+}
+VkResult vka_pstore_gfx(const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p, PFN_vkCreateGraphicsPipelines real) {
+    uint64_t key = vkpsk_graphics(ci, ps_res, NULL);
+    if (!key) { atomic_fetch_add(&g_ps_nokey, 1); return real(V.dev, g_pc, 1, ci, a, p); }
+    return ps_make(key, 1, ci, a, p, (void *)real);
+}
+VkResult vka_pstore_compute(const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p, PFN_vkCreateComputePipelines real) {
+    uint64_t key = vkpsk_compute(ci, ps_res, NULL);
+    if (!key) { atomic_fetch_add(&g_ps_nokey, 1); return real(V.dev, g_pc, 1, ci, a, p); }
+    return ps_make(key, 0, ci, a, p, (void *)real);
+}
 static void pc_open(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, pc_open_once); }   // (the prewarm threads it starts call it too: they wait for it)
 // len bytes of data to path through tmp, whole or not at all: 1 when path holds them. The stream is closed exactly once (fclose ends it even when it fails, so a second
 // fclose on the failure path was undefined), and tmp is removed on any failure; the file path held before stays
@@ -278,7 +374,14 @@ static void save_now(void) {
     uint64_t t = now_ns();
     uint64_t made = __atomic_load_n(&g_made, __ATOMIC_RELAXED);
     size_t n = 0; void *d = NULL;
-    if (g_pc && g_pc_path[0] && made != g_saved_at) {
+    if (g_ps_on && made != g_saved_at) {   // the store: its records went to disk as each pipeline was made; the use file, and a rewrite past the budget
+        int ok = vkps_flush(&g_ps); g_saved_at = made;
+        VLOG("pipeline store: %u pipelines, %.1f MB on disk%s; this run %llu read from it, %llu compiled and put, %llu compiled again over a stored one (%llu of them the same bytes, not put), %llu made without it (no key), "
+             "%llu not made, %.1f MB put, %.0f ms in the store's own calls", vkps_count(&g_ps), vkps_bytes(&g_ps) / 1e6, ok ? "" : " (the flush failed)",
+             (unsigned long long)g_ps_hit, (unsigned long long)g_ps_miss, (unsigned long long)g_ps_again, (unsigned long long)g_ps_same, (unsigned long long)g_ps_nokey, (unsigned long long)g_ps_fail,
+             g_ps_put / 1e6, g_ps_ns / 1e6);
+    }
+    if (g_pc && g_pc_path[0] && !g_ps_on && made != g_saved_at) {
         // The cache grows between the size query and the copy while prewarm and optimizer threads add pipelines: the copy then answers VK_INCOMPLETE with a partial
         // blob. Tried up to 3 times with a quarter more room; only a complete copy (VK_SUCCESS) is written
         VkResult gr = VK_INCOMPLETE;
