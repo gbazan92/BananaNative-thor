@@ -158,7 +158,8 @@ static VkResult VKAPI_CALL ps_cpl(VkDevice d, const VkPipelineLayoutCreateInfo *
 // A pipeline made with the session cache goes through the store (vka_pso.c vka_pstore_gfx): one pipeline at a time, each with a small cache of its own
 static VkResult VKAPI_CALL fp_cgp(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
     uint64_t f = vka_fp_host(NULL);
-    VkResult r = c && n == 1 && c == vka_pstore_cache() ? vka_pstore_gfx(ci, a, p, g_cgp) : g_cgp(d, c, n, ci, a, p);
+    // (DM_VK_PSO_STATS: with no cache at all, so each one is compiled and has statistics; the store neither gives blobs without them nor keeps the captured ones)
+    VkResult r = c && n == 1 && c == vka_pstore_cache() ? (V.pexec ? g_cgp(d, VK_NULL_HANDLE, n, ci, a, p) : vka_pstore_gfx(ci, a, p, g_cgp)) : g_cgp(d, c, n, ci, a, p);
     vka_fp_back(f); return r; }
 static VkResult VKAPI_CALL fp_ccp(VkDevice d, VkPipelineCache c, uint32_t n, const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p) {
     uint64_t f = vka_fp_host(NULL);
@@ -326,6 +327,10 @@ static int init_once(void) {
     V.push_desc = x_push; V.vin_dyn = x_vin && fvin.vertexInputDynamicState; V.null_desc = x_rob && frob.nullDescriptor; V.idx8 = x_i8 && fi8.indexTypeUint8;
     V.divisor = x_div && fdiv.vertexAttributeInstanceRateDivisor; V.logic_op = f2.features.logicOp; V.dual_src = f2.features.dualSrcBlend; V.geom = f2.features.geometryShader;
     V.tess = f2.features.tessellationShader; V.depth_clamp = f2.features.depthClamp; V.pexec = x_pexec && fpexec.pipelineExecutableInfo; V.fill_lines = f2.features.fillModeNonSolid; V.depth_bias_clamp = f2.features.depthBiasClamp;
+    if (VKA_ENV("DM_VK_PSO_STATS", 0))
+        VLOG("pipeline statistics (DM_VK_PSO_STATS): %s", V.pexec ? "on: every whole graphics pipeline is compiled with them, without the pipeline store (this session loads slower)"
+             : x_pexec ? "off: the driver has VK_KHR_pipeline_executable_properties but not its pipelineExecutableInfo feature"
+             : "off: the driver does not have VK_KHR_pipeline_executable_properties");
     V.depth_bounds = f2.features.depthBounds && VKA_ENV("DM_VK_DEPTH_BOUNDS", 1);   // (enabled with the rest of f2; DM_VK_DEPTH_BOUNDS=0: the bounds ignored, as before)
     V.multi_vp = f2.features.multiViewport; V.a2c = 1; V.vstores = f2.features.vertexPipelineStoresAndAtomics; V.fstores = f2.features.fragmentStoresAndAtomics; V.mesh = x_mesh && fmesh.meshShader; V.task = V.mesh && fmesh.taskShader;
     if (!f12.timelineSemaphore || !f13.dynamicRendering) { VRED("the device lacks timeline semaphores (%d) or dynamic rendering (%d)", f12.timelineSemaphore, f13.dynamicRendering); return 0; }
