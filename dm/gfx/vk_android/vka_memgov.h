@@ -59,7 +59,7 @@ static inline int vkmg_update(vkmg_state *st, const vkmg_cfg *c, const vkmg_samp
 // game read them again), and lmkd kills on the stall per second, not on what is left. At a capped rate the same load takes longer, but the kernel reclaims for it at
 // its own pace instead of in direct reclaim. high_mbs / crit_mbs: MiB a second (0: not paced); max_ms: the longest one read waits
 typedef struct { int high_mbs, crit_mbs, max_ms; } vkmg_pace;
-static inline vkmg_pace vkmg_pace_default(void) { vkmg_pace p = {40, 12, 1000}; return p; }
+static inline vkmg_pace vkmg_pace_default(void) { vkmg_pace p = {32, 12, 1000}; return p; }   // (32: paced reads alone stay under refault_high, 8,192 pages a second; at 40 the governor held itself at high for a minute of loading, 2026-11-26)
 static inline uint64_t vkmg_read_delay_ns(const vkmg_pace *p, int level, uint64_t bytes) {
     int mbs = level >= 3 ? p->crit_mbs : level >= 2 ? p->high_mbs : 0;
     if (mbs <= 0 || !bytes) return 0;

@@ -64,7 +64,7 @@ int main(void) {
     // file reads paced at high and critical: the game's own reads stretched over more time, so the area load's refaults come at a rate the kernel reclaims for
     { vkmg_pace p = vkmg_pace_default();
       CHECK(vkmg_read_delay_ns(&p, 0, 8 << 20) == 0 && vkmg_read_delay_ns(&p, 1, 8 << 20) == 0, "calm and watch: reads are not paced");
-      CHECK(vkmg_read_delay_ns(&p, 2, 40ull << 20) == 1000000000ull / 1 * 1 && vkmg_read_delay_ns(&p, 2, 4ull << 20) == 100000000ull, "high: 40 MiB a second (4 MiB wait 100 ms)");
+      CHECK(vkmg_read_delay_ns(&p, 2, 32ull << 20) == 1000000000ull && vkmg_read_delay_ns(&p, 2, 4ull << 20) == 125000000ull, "high: 32 MiB a second (4 MiB wait 125 ms), under the refault mark the paced reads alone would reach (8,192 pages a second against 10,000)");
       CHECK(vkmg_read_delay_ns(&p, 3, 12ull << 20) == 1000000000ull && vkmg_read_delay_ns(&p, 3, 3ull << 20) == 250000000ull, "critical: 12 MiB a second");
       CHECK(vkmg_read_delay_ns(&p, 2, 512ull << 20) == (uint64_t)p.max_ms * 1000000ull, "one read waits at most max_ms (%d)", p.max_ms);
       vkmg_pace off = p; off.high_mbs = off.crit_mbs = 0; CHECK(vkmg_read_delay_ns(&off, 3, 8 << 20) == 0, "a rate of 0 turns the pacing off"); }
