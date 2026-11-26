@@ -24,6 +24,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+static int present_order_on(void);   // (with present_order, below)
 
 __attribute__((weak)) void dm_guest_frame_tick(void) {}
 
@@ -767,7 +768,7 @@ static void timing_poll(void) {
         lat[nl++] = (pt[i].actualPresentTime - g_filled[id % PRING].ns) / 1e6;
         if (nl == 300) {
             for (int a = 1; a < nl; a++) for (int b = a; b > 0 && lat[b - 1] > lat[b]; b--) { double x = lat[b]; lat[b] = lat[b - 1]; lat[b - 1] = x; }
-            VLOG("present latency: last submission to screen p50/p90 %.1f/%.1f ms over %d frames (DM_VK_PRESENT_ORDER=%d)", lat[150], lat[270], nl, (int)VKA_ENV("DM_VK_PRESENT_ORDER", 1));
+            VLOG("present latency: last submission to screen p50/p90 %.1f/%.1f ms over %d frames (DM_VK_PRESENT_ORDER=%d)", lat[150], lat[270], nl, present_order_on());
             nl = 0;
         }
     }
@@ -866,7 +867,12 @@ void vka_present_picture_size(int cw, int ch, int *pw, int *ph) {
     *pw = fr[2]; *ph = fr[3];
 }
 // A frame whose submissions are all on the queue already, with DM_VK_PRESENT_ORDER on (the default): its copy (and frame generation's work) need no wait for it (see present_one)
-static int present_order(uint64_t fence) { return VKA_ENV("DM_VK_PRESENT_ORDER", 1) && fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE); }
+// Unset, it is off when the host signals the timelines (V.tl_host, DM_VK_TL_HOST): there a frame's submissions can wait for values the host signals later, and on the
+// AYN Thor (Turnip T30 on KGSL, Ocarina of Time) the copy then took the window texture before the frame was drawn in it under a heavy frame: the screen showed the
+// frame before it and this one in turn (the camera going back and forth), gone with the wait for the timeline value (2026-11-26). Which part reorders the work, the
+// parked waits or the driver, is open
+static int present_order_on(void) { return VKA_ENV("DM_VK_PRESENT_ORDER", V.tl_host ? 0 : 1); }
+static int present_order(uint64_t fence) { return present_order_on() && fence <= __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE); }
 static int present_one(const pq_item *it) {
     if (!g_surf || vka_hung()) return 0;
     { static int rw = -1; int w = rot_wanted(); if (rw >= 0 && w != rw) { VLOG("DM_VK_PRETRANSFORM=%d: new swapchain", w); g_recreate = 1; } rw = w; }
