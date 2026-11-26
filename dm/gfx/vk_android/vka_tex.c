@@ -1747,12 +1747,13 @@ void vka_tex_cache_stats(char *b, size_t n) {   // the `ctl stats` line's textur
              in.psi_some10 < 0 ? 0 : in.psi_some10, full < 0 ? 0 : full, c.psi == 0 ? "pressure term off" : pressed ? "pressed" : "the RAM rule",
              (unsigned long long)g_img_made_n, g_img_made_b / 1048576.0, (unsigned long long)g_img_evict_n, g_img_evict_b / 1048576.0);
     pthread_mutex_unlock(&g_tmu);
+    { size_t l = strlen(b); if (l + 4 < n) { snprintf(b + l, n - l, "; "); vka_memgov_stats(b + l + 2, n - l - 2); } }   // (vka_memgov.c: the time at each level)
 }
 static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
     vktl_cfg cfg = img_cfg();
     int env = VKA_ENV("DM_VK_IMG_LIMIT_MB", 0);
     g_img_pinned = env > 0;
-    if (g_img_lim && cur_frame < g_lim_frame + (g_psi.pressed ? 15 : 60)) return;
+    if (g_img_lim && cur_frame < g_lim_frame + (vka_memgov_level() >= 2 ? 4 : g_psi.pressed ? 15 : 60)) return;   // (the governor at high or critical: every 4 frames)
     g_lim_frame = cur_frame;
     uint64_t imgs = g_img_bytes + vka_imem_zbytes();
     vktl_in in = {.img_bytes = imgs, .psi_some10 = -1};
@@ -1762,6 +1763,9 @@ static void img_limit_update(uint64_t cur_frame) {   // caller holds g_tmu
                        if (n > 0) { buf[n] = 0; in.mem_total = meminfo_kb(buf, "MemTotal:") << 10; in.mem_avail = meminfo_kb(buf, "MemAvailable:") << 10; } }
         // Memory pressure (vktl_pressure_limit): /proc/pressure/memory, read before the limit so the reserve rule and the pressure term decide on the same state
         if (cfg.psi) psi_read(&in.psi_some10, NULL);
+        // The memory governor (vka_memgov.h): at high the pressure policy presses at once, at critical it gives back what is not the working set, instead of both
+        // waiting for the 10-second average to reach their marks (an area load killed the game before it did)
+        { int gl = vka_memgov_level(); if (gl >= 3 && in.psi_some10 < cfg.shrink) in.psi_some10 = cfg.shrink; else if (gl >= 2 && in.psi_some10 < cfg.hold) in.psi_some10 = cfg.hold; }
         uint32_t heap = V.local_type < V.memp.memoryTypeCount ? V.memp.memoryTypes[V.local_type].heapIndex : 0;
         if (heap < V.memp.memoryHeapCount) in.heap_size = V.memp.memoryHeaps[heap].size;
         static PFN_vkGetPhysicalDeviceMemoryProperties2 gmp2;

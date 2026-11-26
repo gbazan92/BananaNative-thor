@@ -346,6 +346,7 @@ static int init_once(void) {
 #undef D
     void vka_hostmem_install(void); vka_hostmem_install();   // the live objects counted (vka_hostmem.c): first, so the wrappers below call through it
     fp_wrap_compiles();
+    vka_memgov_start();   // (vka_memgov.c: the pressure level the texture cache and the compile gate act on)
     vka_shader_pfb_hook();   // (over the FPCR wrapper: the module it makes is the rewritten one)
     if (V.vrs) {
         V.cmd_fsr = (PFN_vkCmdSetFragmentShadingRateKHR)vk.vkGetDeviceProcAddr(V.dev, "vkCmdSetFragmentShadingRateKHR");

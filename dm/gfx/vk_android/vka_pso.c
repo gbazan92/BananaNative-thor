@@ -1133,6 +1133,10 @@ static int gate_enter(int frame, int heavy) {
         if (waited) { if (frame) { if (heavy) o.frame_heavy_wait--; else o.frame_wait--; } else { if (heavy) o.spec_heavy_wait--; else o.spec_wait--; } }
         // a speculative compile waits while the maps are over vkpg_spec_ok's share (the count is the slots' own, read every 0.5 s); the frame's never does
         int held = !frame && !vkpg_spec_ok(atomic_load(&g_gate_maps), atomic_load(&g_gate_mx), VKA_ENV("DM_VK_SPEC_MAPS_PCT", VKPG_SPEC_PCT));
+        // The memory governor (vka_memgov.h): one compile at a time from watch, and at high or critical the speculative ones (prewarm, optimizer, the boot hold's)
+        // wait; a compile a draw waits for always goes on
+        int gl = vka_memgov_level(); if (gl >= 1 && slots > 1) slots = 1;
+        if (!frame && gl >= 2 && !held) { held = 1; static _Atomic int k; if (atomic_fetch_add(&k, 1) < 8) VLOG("speculative pipeline compiles wait: the memory governor is at %s; the frame's compiles go on", gl >= 3 ? "critical" : "high"); }
         if (held && !atomic_exchange(&g_gate_spec_held, 1))
             VLOG("speculative pipeline compiles (prewarm, optimizer) wait: memory maps %d of %d (from %d %% of vm.max_map_count; the driver's compiles leave maps behind), the frame's compiles go on",
                  atomic_load(&g_gate_maps), atomic_load(&g_gate_mx), VKA_ENV("DM_VK_SPEC_MAPS_PCT", VKPG_SPEC_PCT));

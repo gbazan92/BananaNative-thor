@@ -534,6 +534,8 @@ uint64_t vka_shader_lib_id(void);        // the library played, as a hash of its
 #include "vka_pckeep.h"
 // The pipeline store (vka_pso.c, vka_pstore.h): the session cache a pipeline is made with to go through the store (VK_NULL_HANDLE: the store is off), and the
 // makes vka_dev.c's compile wrappers hand such a pipeline to; vka_psreg_get answers vka_pskey.h's resolver from what vka_dev.c registered at each creation
+// The memory governor (vka_memgov.c, vka_memgov.h): the process's memory pressure level, 0 calm, 1 watch, 2 high, 3 critical; started with the device
+int vka_memgov_level(void); void vka_memgov_start(void); void vka_memgov_stats(char *o, size_t n);
 VkPipelineCache vka_pstore_cache(void);
 VkResult vka_pstore_gfx(const VkGraphicsPipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p, PFN_vkCreateGraphicsPipelines real);
 VkResult vka_pstore_compute(const VkComputePipelineCreateInfo *ci, const VkAllocationCallbacks *a, VkPipeline *p, PFN_vkCreateComputePipelines real);
