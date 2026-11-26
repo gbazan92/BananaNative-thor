@@ -1580,6 +1580,16 @@ static void pw_start(void) {
     int nt = VKA_ENV("DM_VK_PREWARM", V.qcom_old ? 0 : 4);
     if (nt <= 0 || !g_pw_load_n) { if (g_pw_load_n) VLOG("prewarm: off (%s): %u keys not made ahead", getenv("DM_VK_PREWARM") ? "DM_VK_PREWARM=0" : "default on Qualcomm's driver before 512.800; DM_VK_PREWARM=4 on", g_pw_load_n); return; }
     if (nt > 4) nt = 4;
+    // A warm pipeline store (DM_VK_PSTORE) makes a stored pipeline in under a millisecond when a draw first asks for it, so making the list ahead only holds every
+    // pipeline of every place in memory from the start: on an AYN Thor (11 GiB) the boot hold made all 3,245 in 2 s, and the driver kept 283 MiB of host memory in 2,334
+    // pipeline objects (DM_VK_HOSTMEM) besides their GPU code for the whole run, which lmkd then found when the forest's heavy view loaded (2026-11-26). With the store
+    // holding at least three quarters of the list's keys, nothing is made ahead and there is no boot hold; a colder store (a new driver, a new library) still gets both.
+    // DM_VK_PSTORE_PREWARM=1 makes the list ahead anyway
+    if (g_ps_on && !VKA_ENV("DM_VK_PSTORE_PREWARM", 0) && (uint64_t)vkps_count(&g_ps) * 4 >= (uint64_t)g_pw_load_n * 3) {
+        VLOG("prewarm: skipped, the pipeline store is warm (%u pipelines for %u keys): each pipeline is read from it when it is first drawn, so only this run's are in memory "
+             "(DM_VK_PSTORE_PREWARM=1 makes the list ahead)", vkps_count(&g_ps), g_pw_load_n);
+        return;
+    }
     heavy_load();   // the shaders earlier runs found long on this driver (build_end)
     g_pw_t0 = now_ns();
     // The boot hold (prep_wait) starts with the threads, so their first compiles already have its slots. g_pw_threads is the count before any thread runs: a thread

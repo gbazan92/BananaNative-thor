@@ -754,6 +754,7 @@ DM_VK_PSTORE_CHECK	developer	Memory			text			both
 DM_VK_PSTORE_DIR	developer	Memory			text			both							
 DM_VK_PSTORE_HIT_MS	developer	Memory			text			both							
 DM_VK_PSTORE_MB	developer	Memory			text			both							
+DM_VK_PSTORE_PREWARM	developer	Memory			text			both							
 DM_VK_PUSH_DEDUP	developer	Graphics			text			both							
 DM_VK_PUSH_DELTA	developer	Diagnostics			text			both							
 DM_VK_QS_TRACE	developer	Diagnostics			text			both							
