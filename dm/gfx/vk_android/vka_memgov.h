@@ -53,3 +53,16 @@ static inline int vkmg_update(vkmg_state *st, const vkmg_cfg *c, const vkmg_samp
     if (s->t_ns - st->cool_from_ns >= (uint64_t)c->cool_ms * 1000000ull) { st->level--; st->cool_from_ns = st->level ? s->t_ns : 0; }
     return st->level;
 }
+
+// File reads paced at high and critical (dm/host/hle_fs.c h_fs_ReadFile): the game's own reads stretched over more time. Why: before each lmkd kill on the Thor the game
+// read 100-145 MB/s from storage, nearly all of it refaults (27,000-33,000 pages a second: the area load's working set did not fit, so the kernel dropped pages and the
+// game read them again), and lmkd kills on the stall per second, not on what is left. At a capped rate the same load takes longer, but the kernel reclaims for it at
+// its own pace instead of in direct reclaim. high_mbs / crit_mbs: MiB a second (0: not paced); max_ms: the longest one read waits
+typedef struct { int high_mbs, crit_mbs, max_ms; } vkmg_pace;
+static inline vkmg_pace vkmg_pace_default(void) { vkmg_pace p = {40, 12, 1000}; return p; }
+static inline uint64_t vkmg_read_delay_ns(const vkmg_pace *p, int level, uint64_t bytes) {
+    int mbs = level >= 3 ? p->crit_mbs : level >= 2 ? p->high_mbs : 0;
+    if (mbs <= 0 || !bytes) return 0;
+    uint64_t ns = bytes * 1000000000ull / ((uint64_t)mbs << 20), cap = (uint64_t)p->max_ms * 1000000ull;
+    return ns < cap ? ns : cap;
+}

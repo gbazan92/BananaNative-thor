@@ -167,6 +167,8 @@ DM_MEM_CAP_GB	internal	Memory			text			both						Mac or iOS only
 DM_MEM_FILEBACK	advanced	Memory	RAM saver		toggle			game		Game settings > RAM saver					
 DM_MEM_FILEBACK_KINDS	developer	Memory			text			both							
 DM_MEM_FILEBACK_MB	developer	Memory			text			both							
+DM_MEM_GOV_READ_CRIT_MBS	developer	Memory			text			both							
+DM_MEM_GOV_READ_MBS	developer	Memory			text			both							
 DM_MEM_PSILOG	developer	Memory			text			both							
 DM_MEM_RSSLOG	developer	Memory			text			both							
 DM_METAL_CAPTURE	internal	Diagnostics			text			both						Mac or iOS only	

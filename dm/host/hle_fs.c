@@ -16,6 +16,8 @@
 #include "romfs_image.h"
 #include "nup_image.h"
 #include "save_sync.h"
+#include "../gfx/vk_android/vka_memgov.h"
+#include <time.h>
 
 // Every take-over in this file runs on the big host stack (hle_bigstack.c): path buffers are sized by PATH_MAX and one file open takes 6-7 KB of stack, while a game's save thread can have as little as 8 KB (Super Mario 3D World + Bowser's Fury)
 #undef HLE_FORCE
@@ -1005,6 +1007,31 @@ HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; host mounts: an add-on content moun
 // With DM_FS: the host's time in open(2) and pread(2) for the game, one line every 2 s while it reads (how much of a load the files take; on Android's shared storage each
 // open goes through FUSE)
 static _Atomic uint64_t g_fst_open_n, g_fst_open_ns, g_fst_read_n, g_fst_read_ns, g_fst_read_b, g_fst_last;
+// The memory governor's read pacing (vka_memgov.h vkmg_read_delay_ns has why): at high or critical memory pressure a game read waits in proportion to its size.
+// vka_memgov_level is the Android replay's (vka_memgov.c); weak, so a host without it (the Mac's) never paces. DM_MEM_GOV_READ_MBS / DM_MEM_GOV_READ_CRIT_MBS set
+// the rates (MiB a second; 0 = no pacing at that level). A line every 5 s while reads are paced, with what they read and waited
+int vka_memgov_level(void) __attribute__((weak));
+static _Atomic uint64_t g_pace_bytes, g_pace_ns, g_pace_logged_ns;
+static void fs_pace(uint64_t bytes) {
+    if (!vka_memgov_level || !bytes) return;
+    int lvl = vka_memgov_level();
+    if (lvl < 2) return;
+    static vkmg_pace p; static _Atomic int init;
+    if (!atomic_load(&init)) {
+        vkmg_pace d = vkmg_pace_default(); const char *e;
+        if ((e = getenv("DM_MEM_GOV_READ_MBS")) && *e) d.high_mbs = atoi(e);
+        if ((e = getenv("DM_MEM_GOV_READ_CRIT_MBS")) && *e) d.crit_mbs = atoi(e);
+        p = d; atomic_store(&init, 1);
+    }
+    uint64_t ns = vkmg_read_delay_ns(&p, lvl, bytes);
+    if (!ns) return;
+    struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
+    while (nanosleep(&ts, &ts) && errno == EINTR) {}
+    uint64_t b = atomic_fetch_add(&g_pace_bytes, bytes) + bytes, w = atomic_fetch_add(&g_pace_ns, ns) + ns, t = now_ns(), last = atomic_load(&g_pace_logged_ns);
+    if (t - last >= 5000000000ull && atomic_compare_exchange_strong(&g_pace_logged_ns, &last, t))
+        LOG("[fs] game reads paced by the memory governor (%s): %.1f MiB read with %.1f s of waits so far (DM_MEM_GOV_READ_MBS %d, DM_MEM_GOV_READ_CRIT_MBS %d MiB/s)",
+            lvl >= 3 ? "critical" : "high", b / 1048576.0, w / 1e9, p.high_mbs, p.crit_mbs);
+}
 static void fs_stat_note(int read, uint64_t t0, uint64_t bytes) {
     uint64_t t = now_ns(), dt = t - t0;
     if (read) { atomic_fetch_add(&g_fst_read_n, 1); atomic_fetch_add(&g_fst_read_ns, dt); atomic_fetch_add(&g_fst_read_b, bytes); }
@@ -1179,6 +1206,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
             romfs_img *m = g_mnt[IMG_M(h)].img; char why[400] = ""; uint64_t f0 = now_ns();
             const uint8_t *src = nup_z_get(m, x->a, why, sizeof why);
             if (!src) { LOG("[RED] fs ReadFile: cannot decompress a file of %s: %s", ((nup_aux *)m->aux)->what, why); return RES_FAIL; }
+            fs_pace(sz);
             dm_guest_write_prepare(buf, sz);
             memcpy(buf, src + off, sz);
             nup_z_put(m, x->a);
@@ -1186,6 +1214,7 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
             return RES_OK;
         }
     }
+    fs_pace(sz);   // (before the clock: the wait is the governor's, not the storage's)
     uint64_t fst0 = now_ns();
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
     while (got < sz) {
