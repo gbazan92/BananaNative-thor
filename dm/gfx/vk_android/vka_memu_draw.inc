@@ -80,6 +80,17 @@ static void memu_dispatch(const vka_dstate *d, int st, vka_shader *cs, const vka
     vk.vkCmdPushConstants(g_cb, lay->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, VKA_MEMU_PUSH_BYTES, pc);
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     vk.vkCmdDispatchIndirect(g_cb, MB.rec.buf, MB.rec.off + ((VkDeviceSize)idx * VKA_MEMU_REC_WORDS + argw) * 4);
+    if (!vka_gp_active) return;
+    vka_gp_note('c', cs->key, 0, 0);   // (the step's compute form; indirect, so no workgroup count)
+    // DM_VK_GPUPROF_MEMU=1 (live, diagnostic): in the timed frame only, each task and mesh dispatch ends in a compute barrier and a mark of its own, so the
+    // "by compute shader" line gives each compute form's time (the batch's dispatches otherwise share the step its next memu_bar ends). It serializes that frame's
+    // dispatches, as DM_VK_GPUPROF_SPLIT does its draws
+    if (VKA_ENV("DM_VK_GPUPROF_MEMU", 0)) {
+        VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT};
+        vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        vka_gp_mark(g_cb, st == 6 ? "memu-task" : "memu-mesh", 0);
+    }
 }
 // A helper pass over the batch's records (setup: one invocation each; distribution: one workgroup each)
 static void memu_helper(int dist) {
