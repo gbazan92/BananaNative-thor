@@ -2013,7 +2013,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
     return im;
 }
 vka_img *vka_tex_acquire(uint64_t serial) {
-    pthread_mutex_lock(&g_tmu); smap_ent *e = map_get(serial); vka_img *im = e ? e->im : NULL; if (im) { im->refs++; im->holds++; im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); } pthread_mutex_unlock(&g_tmu); return im;
+    pthread_mutex_lock(&g_tmu); smap_ent *e = map_get(serial); vka_img *im = e ? e->im : NULL; if (im) { im->refs++; im->holds++; im->fplan_read = 1; im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); } pthread_mutex_unlock(&g_tmu); return im;
 }
 // References to the live images (at most max), for the replayer's dumps; each dropped with vka_tex_drop. Returns how many were taken
 int vka_tex_live_refs(vka_img **out, int max) {
@@ -3088,18 +3088,35 @@ int vka_tex_id_in_pass_rec(int id, uint8_t dim) {
     }
     return vka_tex_id_in_pass(id);
 }
+uint64_t vka_tex_id_serial_rec(int id, uint8_t dim) {
+    if (id <= 0) return 0;
+    if (id < (1 << 20) && VKA_ENV("DM_VK_TEX_MEMO", 1)) {
+        const vmemo *m = vm_slot(id, dim);
+        if (m->id == id && m->dim == dim && g_tver && m->ver == atomic_load_explicit(&g_tver[id], memory_order_acquire) && m->gen == atomic_load_explicit(&g_tgen, memory_order_acquire) && m->im)
+            return m->im->par ? m->im->par->serial : m->im->serial;
+    }
+    pthread_mutex_lock(&g_tmu);
+    uint64_t s = 0;
+    if (id < g_ntreg && g_treg[id].t.serial) { smap_ent *e = map_get(g_treg[id].t.serial); if (e && e->im) s = e->im->par ? e->im->par->serial : e->im->serial; }
+    pthread_mutex_unlock(&g_tmu);
+    return s;
+}
 // vka_tex_id_view for the recording thread (one thread at a time: the replay worker, or the submitting thread inline), with the memo; storage images take the full path
 VkImageView vka_tex_id_view_rec(int id, VkCommandBuffer cb, uint8_t dim, int storage, VkImageLayout *layout) {
     if (layout) *layout = VK_IMAGE_LAYOUT_GENERAL;
-    if (storage || id <= 0 || id >= (1 << 20) || !VKA_ENV("DM_VK_TEX_MEMO", 1)) return id_view(id, cb, dim, storage, NULL, VK_FORMAT_UNDEFINED);
+    if (storage || id <= 0 || id >= (1 << 20) || !VKA_ENV("DM_VK_TEX_MEMO", 1)) {
+        vka_img *im = NULL; VkImageView v = id_view(id, cb, dim, storage, &im, VK_FORMAT_UNDEFINED);
+        if (im) im->fplan_read = 1;
+        return v;
+    }
     vmemo *m = vm_slot(id, dim);
     if (vm_hit(m, id, dim)) {
-        if (m->im) { m->im->last_frame = vka_frame(); m->im->last_fence = vka_fence_last(); }
+        if (m->im) { m->im->fplan_read = 1; m->im->last_frame = vka_frame(); m->im->last_fence = vka_fence_last(); }
         return m->v;
     }
     uint32_t gen = atomic_load_explicit(&g_tgen, memory_order_acquire), ver = g_tver ? atomic_load_explicit(&g_tver[id], memory_order_acquire) : 0;
     vka_img *im = NULL; VkImageView v = id_view(id, cb, dim, 0, &im, VK_FORMAT_UNDEFINED);
-    if (im) { im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); }
+    if (im) { im->fplan_read = 1; im->last_frame = vka_frame(); im->last_fence = vka_fence_last(); }
     if (v && im && g_tver && !in_fb(im)) *m = (vmemo){id, dim, ver, gen, im, v};
     return v;
 }

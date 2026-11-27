@@ -324,6 +324,7 @@ typedef struct vka_img {
     uint64_t wb_fence;       // the fence of the submission that holds the last copy of its GPU content back into its storage (vka_tex_writeback; 0: none): vka_wbfollow.h
     int wbf_waiting;         // the prepare's last scan found it waiting for that copy-back; a scan that only runs for waiting images visits just these (wbf_visit)
     int wt;                  // the game writes it through WriteTexels (vka_tex.c mtl_tex_write_region): never tracked again
+    int fplan_read;          // F5 frame planner: image has been read as a texture, storage image, copy/blit/DLSS source, or present source
     uint64_t edge_h[2]; int edged;
     uint64_t hash;           // DM_VK_NANSCAN: a hash of the storage at the last upload (vka_tex_id_check)
     uint64_t gw_seen; int from_mem; uint64_t head, up_fence; uint8_t *snap;   // head, up_fence: DM_VK_NANSCAN's storage watch   // the newest GPU write into guest memory its last upload included (vka_tex.c gw_t); content from guest storage (ST_TRACK / ST_FILL)
@@ -465,6 +466,7 @@ void vka_tex_id_peek(int id, char *b, size_t n);   // the same with its storage 
 void vka_tex_feedback(vka_img *const *ims, const uint32_t *levels, int n);   // the open pass's attachments and their levels (n 0: none), for vka_tex_id_view
 int vka_tex_id_in_pass(int id);   // texture ID id's image is an attachment of the open pass (1 = colour, 2 = depth / stencil, 0 = neither)
 int vka_tex_id_in_pass_rec(int id, uint8_t dim);
+uint64_t vka_tex_id_serial_rec(int id, uint8_t dim);   // F5 frame planner: canonical root image serial of texture ID id (0 = unknown), O(1) via vmemo
 int vka_tex_id_ds_planes(int id);   // vka_tex.c: the plane (vka_dsplanes.h) a texture ID of a depth / stencil image reads
 int vka_tex_id_target(int id);                      // the NVN target texture ID id stands for (its view's), -1 = not registered
 int vka_tex_id_can_cube(int id);                    // 1 when texture ID id's image (or registration) can form a Vulkan cube / cube-array view
@@ -657,6 +659,19 @@ void vka_gbar_cb(VkCommandBuffer cb);       // the replay's command buffer (a su
 void vka_gbar_settle(VkCommandBuffer cb);   // before it ends: what is pending, recorded
 int vka_gbar_game(VkCommandBuffer cb, uint32_t bits);   // a game barrier outside a draw pass: 1 = taken, 0 = record the full barrier
 void vka_gbar_stats(char *b, size_t n, double frames);
+// F5 tiled-GPU frame planner (vka_fplan.h, implemented alongside vka_gbar.c and vka_exec.c; DM_VK_FPLAN live bitmask)
+int vka_fplan_bits(void);
+int vka_fplan_pending(void);
+void vka_fplan_rp_end(VkCommandBuffer cb, const uint64_t *cser, int nc, uint64_t dser, int dw);
+int vka_fplan_check_draw_sample(VkCommandBuffer cb, const uint64_t *samp, int nsamp, int any_pool, int rp_open, int *need_rp_end, uint8_t *src_mask);
+void vka_fplan_emit_gfx(VkCommandBuffer cb, uint8_t src_mask);
+void vka_fplan_before_rp(VkCommandBuffer cb, const uint64_t *att, int natt);
+void vka_fplan_rp_checked(int on);
+void vka_fplan_in_ub(int on);
+void vka_fplan_ub_war(VkCommandBuffer cb);
+void vka_fplan_note_store_dc(int is_depth);
+void vka_fplan_stats(char *b, size_t n, double frames);
+uint32_t vka_exec_fplan_store_dc(const p_set_rt *rt, int n, uint32_t c_unread, int d_unread, int s_unread);
 void vka_enc_start(VkCommandBuffer cb);     // after vkBeginCommandBuffer on the replay thread: its calls into cb are deferred (when DM_VK_ENC is on)
 void vka_enc_stop(void);                    // before vkEndCommandBuffer / a submit / a pool use: every deferred call made, none deferred from now on
 void vka_enc_sync(void);                    // every deferred call made (a direct call that must land in order follows)

@@ -13,6 +13,7 @@
 #include "vka_t2tpath.h"
 #include "vka_qsched.h"
 #include "vka_skipwarn.h"
+#include "vka_fplan.h"
 #include <math.h>
 #include <sys/prctl.h>
 #include <stdlib.h>
@@ -138,6 +139,7 @@ void mtl_set_frame(uint64_t f) {
           vka_floor_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb);
           vka_rp_bar_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           vka_gbar_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
+          vka_fplan_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           oq_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb);
           { void vka_vrs_stats(char *b, size_t n, double frames); vka_vrs_stats(pb, sizeof pb, n); if (pb[0]) VLOG("%s", pb); }
           { void vka_drv_memo_stats(char *b, size_t n); vka_drv_memo_stats(pb, sizeof pb); if (pb[0]) VLOG("%s", pb); }
@@ -1217,6 +1219,7 @@ static void copy_bt(const p_copy_b2t *c, int to_tex) {
     vka_img *im = vka_tex_get(c->tex, g_cb);
     if (!im) return;
     if (to_tex) vka_tex_own(im, g_cb);
+    else im->fplan_read = 1;
     VkImageAspectFlags asp = copy_aspect(im, to_tex ? "buffer → texture copy" : "texture → buffer copy"); if (!asp) return;
     if (im->samples > 1) { VRED_ONCE("buffer copy of a multisampled texture"); return; }
     const vka_fmt *f = &im->f;
@@ -1348,6 +1351,7 @@ static void copy_t2t(const p_copy_t2t *c) {
     if (!c->src || !c->dst) return;
     vka_img *s = vka_tex_get(c->src, g_cb), *d = vka_tex_get(c->dst, g_cb);
     if (!s || !d) return;
+    s->fplan_read = 1;
     vka_tex_own(d, g_cb);
     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
     unsigned sz0 = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, dz0 = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
@@ -1408,6 +1412,9 @@ static void dlss_eval(const p_dlss *o) {
         VRED_ONCE("DLSS stand-in: formats %#x → %#x: no colour input or an output a blit cannot write (compressed, depth or multisampled): the output stays unwritten", ct->d.format, ot->d.format); return; }
     vka_tex_own(d, g_cb);
     uint32_t sl = 0, dl = 0; if (!vka_img_lv(s, &sl) || !vka_img_lv(d, &dl)) return;
+    s->fplan_read = 1;
+    if (o->tex[DLSS_DEPTH]) { vka_img *z_ = vka_tex_get(o->tex[DLSS_DEPTH], g_cb); if (z_) z_->fplan_read = 1; }
+    if (o->tex[DLSS_MOTION]) { vka_img *m_ = vka_tex_get(o->tex[DLSS_MOTION], g_cb); if (m_) m_->fplan_read = 1; }
     int iw = o->iw > 0 ? o->iw : (int)s->w, ih = o->ih > 0 ? o->ih : (int)s->h, ow = o->ow > 0 ? o->ow : (int)d->w, oh = o->oh > 0 ? o->oh : (int)d->h;
     int sx = o->base[DLSS_COLOR][0], sy = o->base[DLSS_COLOR][1], dx = o->base[DLSS_OUTPUT][0], dy = o->base[DLSS_OUTPUT][1];
     if (sx < 0 || sy < 0 || dx < 0 || dy < 0 || sx + iw > (int)s->w || sy + ih > (int)s->h || dx + ow > (int)d->w || dy + oh > (int)d->h) {
@@ -1792,6 +1799,7 @@ void vka_memu_stop_stats(char *b, size_t n, double frames) {
     memcpy(s0, g_memu_stop, sizeof s0);
 }
 static int memu_allowed(uint32_t op) {
+    if (op == OP_SIGNAL_EVENT && (vka_fplan_bits() & VKFP_MEMU_EVENT)) return 1;
     switch (op) {
     case OP_END: case OP_JUMP: case OP_BEGIN: case OP_CALL: case OP_DRAW: case OP_DRAW_IDX: case OP_SCISSOR: case OP_COPY_STRIDE: case OP_CLEAR_COLOR: case OP_CLEAR_DS:
     case OP_REPORT_COUNTER: case OP_RESET_COUNTER: case OP_FENCE_SYNC: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR:
@@ -1845,6 +1853,92 @@ static void memu_before_draw(const uint8_t *p, const p_draw *d) {
     if (!vka_rp_on()) { if (!g_memu_cover || (mesh && !vka_memu_has(p))) memu_scan(p); }
     else if (mesh && !vka_memu_has(p)) { vka_rp_end(); vka_memu_n_splits++; memu_scan(p); }
     vka_memu_cur(p);   // (after the look-ahead: the next entry of this record in the batch, which moves past it; a record met twice in one look-ahead has an entry per meeting)
+}
+
+// ---------- F5 frame planner: look-ahead STORE_OP_DONT_CARE ----------
+static const uint8_t *g_fp_p;   // current draw record in exec() when opening a render pass (NULL otherwise)
+static int fp_view_same(const view_t *a, const view_t *b) {
+    return a->set_levels == b->set_levels && a->set_layers == b->set_layers && (!a->set_levels || (a->base_level == b->base_level && a->nlevels == b->nlevels))
+        && (!a->set_layers || (a->min_layer == b->min_layer && a->nlayers == b->nlayers));
+}
+static int fp_rt_same(const p_set_rt *a, const p_set_rt *b) {
+    if (a->n != b->n || a->depth != b->depth || !!a->has_dview != !!b->has_dview || (a->has_dview && !fp_view_same(&a->dview, &b->dview))) return 0;
+    for (int i = 0; i < a->n && i < 8; i++) {
+        if (a->color[i] != b->color[i] || !!a->has_cview[i] != !!b->has_cview[i]) return 0;
+        if (a->color[i] && a->has_cview[i] && !fp_view_same(&a->cview[i], &b->cview[i])) return 0;
+    }
+    return 1;
+}
+static int fp_full_sc(const tex_t *t, const view_t *v, int hv, const p_scissor *sc, int has_sc) {
+    if (!has_sc || !t) return 1;
+    uint32_t lv = hv && v->set_levels ? v->base_level : 0;
+    uint32_t w = t->d.width >> lv ? t->d.width >> lv : 1, h = t->d.height >> lv ? t->d.height >> lv : 1;
+    return sc->x <= 0 && sc->y <= 0 && sc->x + sc->w >= (int)w && sc->y + sc->h >= (int)h;
+}
+uint32_t vka_exec_fplan_store_dc(const p_set_rt *rt, int n, uint32_t c_unread, int d_unread, int s_unread) {
+    if (!g_fp_p || !rt) return 0;
+    uint32_t cand = 0;
+    for (int i = 0; i < n && i < 8; i++) if (rt->color[i]) cand |= 1u << i;
+    if (rt->depth) { cand |= 1u << 8; cand |= 1u << 9; }
+    if (!cand) return 0;
+    uint32_t unr = (c_unread & 0xffu) | (d_unread ? 1u << 8 : 0u) | (s_unread ? 1u << 9 : 0u);
+    const uint8_t *p = g_fp_p, *ret[17]; int nret = g_nxret;
+    memcpy(ret, g_xret, sizeof(ret[0]) * (size_t)nret);
+    p_set_rt cur = *rt; p_scissor sc = S.sc; int has_sc = S.has_sc, in_pass = 1, rc_act = 0, saw_work = 0;
+    uint32_t dc = 0;
+    for (int guard = 0; guard < 2048 && cand; guard++) {
+        op_hdr h; memcpy(&h, p, sizeof h); const void *a = p + 8;
+        if (h.op == OP_END) { if (!nret) break; p = ret[--nret]; continue; }
+        if (h.op == OP_JUMP) { memcpy(&p, a, 8); continue; }
+        if (h.op == OP_CALL) { if (nret == 17) break; ret[nret++] = p + h.size; memcpy(&p, a, 8); continue; }
+        if (h.size < 8) break;
+        if (h.op == OP_WAIT_EVENT || h.op == OP_WAIT_SYNC || h.op == OP_COPY_T2B || h.op == OP_COPY_T2T || h.op == OP_DLSS) break;
+        if (h.op == OP_SCISSOR) { sc = *(const p_scissor *)a; has_sc = 1; p += h.size; continue; }
+        if (h.op == OP_RENDER_COND) { const p_render_cond *rc = a; rc_act = rc->mode != 2; p += h.size; continue; }
+        if (h.op == OP_SET_RT) {
+            cur = *(const p_set_rt *)a;
+            if (in_pass && !fp_rt_same(&cur, rt)) in_pass = 0;
+            p += h.size; continue;
+        }
+        if (in_pass) {
+            if (h.op == OP_DISPATCH || h.op == OP_CLEAR_TEX || h.op == OP_CLEAR_BUF || h.op == OP_COPY_B2B || h.op == OP_COPY_B2T) in_pass = 0;
+            else { p += h.size; continue; }
+        }
+        // Phase B: after this pass ended
+        if (h.op == OP_CLEAR_COLOR && !rc_act) {
+            const p_clear_color *c = a;
+            if (c->index >= 0 && c->index < cur.n && c->index < 8 && cur.color[c->index] && (c->mask & 0xf) == 0xf) {
+                const tex_t *t = cur.color[c->index];
+                for (int i = 0; i < n && i < 8; i++) {
+                    if (!(cand & (1u << i)) || !rt->color[i] || rt->color[i]->serial != t->serial) continue;
+                    if (!!rt->has_cview[i] != !!cur.has_cview[c->index]) continue;
+                    if (rt->has_cview[i] && !fp_view_same(&rt->cview[i], &cur.cview[c->index])) continue;
+                    if (!fp_full_sc(t, &cur.cview[c->index], cur.has_cview[c->index], &sc, has_sc)) continue;
+                    if (!saw_work || (unr & (1u << i))) { dc |= 1u << i; cand &= ~(1u << i); }
+                }
+            }
+        } else if (h.op == OP_CLEAR_DS && !rc_act) {
+            const p_clear_ds *c = a;
+            if (cur.depth && rt->depth && cur.depth->serial == rt->depth->serial && !!rt->has_dview == !!cur.has_dview
+                && (!rt->has_dview || fp_view_same(&rt->dview, &cur.dview))
+                && fp_full_sc(cur.depth, &cur.dview, cur.has_dview, &sc, has_sc)) {
+                if (c->depth_mask && (cand & (1u << 8)) && (!saw_work || (unr & (1u << 8)))) { dc |= 1u << 8; cand &= ~(1u << 8); }
+                if (((unsigned)c->stencil_mask & 0xffu) == 0xffu && (cand & (1u << 9)) && (!saw_work || (unr & (1u << 9)))) { dc |= 1u << 9; cand &= ~(1u << 9); }
+            }
+        } else if (h.op == OP_DRAW || h.op == OP_DRAW_IDX) {
+            for (int i = 0; i < n && i < 8; i++) if (cand & (1u << i)) {
+                for (int j = 0; j < cur.n && j < 8; j++) if (cur.color[j] && rt->color[i] && cur.color[j]->serial == rt->color[i]->serial) { cand &= ~(1u << i); break; }
+            }
+            if ((cand & ((1u << 8) | (1u << 9))) && cur.depth && rt->depth && cur.depth->serial == rt->depth->serial) cand &= ~((1u << 8) | (1u << 9));
+            saw_work = 1;
+            cand &= unr;
+        } else if (h.op == OP_DISPATCH) {
+            saw_work = 1;
+            cand &= unr;
+        }
+        p += h.size;
+    }
+    return dc;
 }
 
 static void seg_write(const void *a) { struct { VkCommandBuffer cb; VkPipelineStageFlagBits st; uint32_t q; } w; memcpy(&w, a, sizeof w); qf.write(w.cb, w.st, g_sqp, w.q); }
@@ -1937,10 +2031,12 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
                           // a mesh draw the look-ahead took past the condition (memu_cond): its entry is taken without a draw, so the next meeting of this record takes its own
                           if (g_cb && vka_memu_on() && h.size >= 8) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); if (d->prim == NVN_PRIM_MESH && !d->mdi_cnt) vka_memu_cur(p); } }
                       if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); qdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
-                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
+                          g_fp_p = (!vka_rp_on() || !vka_rp_open_for(&S.rt, S.has_rt)) ? p : NULL;
+                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); g_fp_p = NULL; oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DRAW_IDX: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
                           if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); qdx_before_draw(p, NULL); memu_before_draw(p, NULL); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
-                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
+                          g_fp_p = (!vka_rp_on() || !vka_rp_open_for(&S.rt, S.has_rt)) ? p : NULL;
+                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); g_fp_p = NULL; oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DISPATCH: mdx_write(); qdx_write(); if (!S.rc_skip && g_cb) vka_dispatch(&S.d, a); break;
         case OP_DRAW_TEX: not_yet(h.op); if (!S.rc_skip && g_oq_count) { g_oq_lost++; g_oqs_skip++; } break;
         default: break;   // state: taken by vka_state_op above
