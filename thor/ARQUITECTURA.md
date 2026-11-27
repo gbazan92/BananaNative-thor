@@ -11,8 +11,8 @@ Versión visual del mismo contenido: https://claude.ai/artifact/FaXnDc6XDYGZ4bVZ
 | Equipo | AYN Thor, Snapdragon 8 Gen 2, Adreno 740, 11 GiB de RAM, serie adb `1a012141` |
 | Juego | The Legend of Zelda: Ocarina of Time (Switch 2), título `0400486024DEC000`, actualización v131072 |
 | Base | Banana Native `v0.3.53-preview` (commit `7ba48a0`), la misma versión que la app oficial instalada |
-| Rama de trabajo | `oot-mem` en `~/Projects/BananaNative-worktrees/oot-mem` |
-| Fork | Repositorio local `~/Projects/BananaNative-thor.git`, rama `thor` (ver [Fork local](#fork-local)) |
+| Directorio de trabajo | `~/Projects/BananaNative-thor`, rama `thor` (clon directo del fork local; `upstream` apunta al repo oficial) |
+| Respaldo del fork | Repositorio bare local `~/Projects/BananaNative-thor.git`, rama `thor` (ver [Fork local](#fork-local)) |
 | App de prueba | `dev.nxnative.android`. La app oficial `dev.bananative.android` no se toca. |
 
 Reglas del proyecto: es algo personal, no se publica nada (ni PR ni repositorio remoto), no se borran partidas guardadas y no se toca la app oficial.
@@ -195,29 +195,29 @@ F1 a F3 eliminan los tirones y los cierres, pero no hacen más rápida la GPU. L
 | Emulación de mesh | `vka_exec.c`, `vka_memu.c/.h`, `vka_memu_draw.inc`, `vka_memu_spv.c/.h` | Agrupa más dibujos de mesh por lote (pasa condiciones de render y cambios de destino) y guarda solo las salidas que lee el pixel shader | `DM_VK_MESH_EMU_COND`, `_RT`, `_TRIM` (activados por defecto) |
 | Límite de texturas | `vka_texlimit.h` | En equipos de 8 a 12 GB, la caché de texturas deja libres al menos 1536 MiB aunque el sistema no esté bajo presión, para no llevar imágenes viejas a la próxima carga de zona | `DM_VK_IMG_RESERVE_MB` (0 = adaptativo) |
 | Launcher | `BackgroundTrim.java`, `GameActivity.java`, `AndroidManifest.xml` | Cierra los procesos en segundo plano de otras apps antes de arrancar el juego | Permisos `KILL_BACKGROUND_PROCESSES` y `QUERY_ALL_PACKAGES` |
-| Tests | `t_android_imres.c`, `t_android_pccap.c`, `t_android_psilog.c`, `t_android_memu.c`, `t_android_texlimit.c`, `Makefile`, `test_game_profile.py` | Pruebas de host de lo anterior | |
+| Presentación en Turnip | `vka_present.c`, `vka_auto.h` | En Turnip el espera de gate sube de 30 a 200 ms (evita presentar frames repetidos/a medio escribir cuando el cuadro supera 30 ms) y desactiva `DM_VK_PRESENT_ORDER` por defecto si `V.tl_host` está activo | `DM_VK_PRESENT_GATE_WAIT` (200 en Turnip), `DM_VK_PRESENT_ORDER` |
+| Tests | `t_android_imres.c`, `t_android_pccap.c`, `t_android_psilog.c`, `t_android_memu.c`, `t_android_texlimit.c`, `t_android_auto.c`, `Makefile`, `test_game_profile.py` | Pruebas de host de lo anterior | |
 | Documentación generada | `docs/env_switches.tsv`, `docs/advanced_settings.tsv`, `docs/agents/game-patches.md` | Regeneradas con `dm/tools/env_switches.py`, `advanced_switches.py` y `docs_patches.py` | |
 
 ## Cómo compilar, instalar y probar
 
+Script seguro (siempre compila la app de prueba `dev.nxnative.android`, solo OoT, e instala con `-r` conservando partidas):
+
 ```sh
-cd ~/Projects/BananaNative-worktrees/oot-mem/android/app
-# Desde 0.3.5x, sin estos flags se compila la app OFICIAL (dev.bananative.android)
-./gradlew --no-daemon -q -PnxLive=false -PnxPlay=false \
-  -PnxGames=0400486024DEC000 -PnxPackEngine=fake apk
-adb -s 1a012141 install -r out/nxnative-android.apk   # -r conserva datos y partidas
+~/Projects/BananaNative-thor/thor/build-test.sh            # compila e instala en 1a012141
+~/Projects/BananaNative-thor/thor/build-test.sh --no-install
 ```
 
 Tests:
 
 ```sh
-cd ~/Projects/BananaNative-worktrees/oot-mem
+cd ~/Projects/BananaNative-thor
 for t in test_docs test_env_switches test_advanced_settings test_game_profile test_auto_defaults test_android_common_host; do
   python3 -m unittest -q dm.tools.tests.$t
 done
 # test_env_switches falla también en upstream: sus docs nombran 5 variables que ya no existen
-make -C dm/host/tests build/t_android_imres build/t_android_psilog build/t_android_pccap \
-  build/t_android_memu build/t_android_texlimit && dm/host/tests/build/t_android_imres
+make -C dm/host/tests build/t_android_auto build/t_android_imres build/t_android_psilog build/t_android_pccap \
+  build/t_android_memu build/t_android_texlimit && dm/host/tests/build/t_android_auto
 ```
 
 Configuración por juego en el equipo, que se lee al arrancar el juego. Una línea `DM_VK_DRIVER=` tiene prioridad sobre el driver elegido en el launcher:
@@ -237,18 +237,18 @@ El fork vive solo en esta máquina, sin servidor remoto, para que nadie lo pueda
 
 | Pieza | Ubicación |
 |---|---|
-| Repositorio del fork (bare) | `~/Projects/BananaNative-thor.git` |
-| Rama del fork | `thor` |
-| Remoto en el repo principal | `thor` (apunta a la carpeta de arriba) |
-| Upstream | `origin` = `https://git.eden-emu.dev/moceure/BananaNative.git` |
+| Directorio de trabajo (fork) | `~/Projects/BananaNative-thor` (rama `thor`) |
+| Respaldo del fork (bare) | `~/Projects/BananaNative-thor.git` (`origin` del clon de arriba) |
+| Upstream oficial (referencia) | `~/Projects/BananaNative` y remoto `upstream` = `https://git.eden-emu.dev/moceure/BananaNative.git` |
+| Datos fuera de git | `~/Projects/oot-work` (`.nup`, backups de partidas, shaders extraídos, drivers, `nxreplay`) |
 
 Flujo para traer una versión nueva de upstream:
 
 ```sh
-cd ~/Projects/BananaNative-worktrees/oot-mem
-git fetch origin --tags
+cd ~/Projects/BananaNative-thor
+git fetch upstream --tags
 git rebase <tag nuevo>      # resolver conflictos; las tablas de docs se regeneran
-git push thor oot-mem:thor --force-with-lease
+git push origin thor --force-with-lease
 ```
 
 Un solo disco no es un respaldo. Conviene copiar `~/Projects/BananaNative-thor.git` a otro disco o a un pendrive cada tanto, por ejemplo con `git clone --mirror` o `git bundle create`.
