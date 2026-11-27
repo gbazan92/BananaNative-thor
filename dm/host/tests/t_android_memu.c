@@ -40,6 +40,7 @@ static void dump(const char *tag, const char *kind, const uint32_t *w, size_t n)
     char p[1024]; snprintf(p, sizeof p, "%s/%s.%s.spv", g_out, tag, kind);
     FILE *f = fopen(p, "wb"); if (f) { fwrite(w, 4, n, f); fclose(f); }
 }
+static int g_slds_mods, g_slds_shufs;
 static int convert(const uint32_t *w, size_t nw, int gl, const char *tag, vka_memu_layout *L) {
     char err[256]; size_t fn = 0; uint32_t *fz = vka_spv_spec_freeze(w, nw, 0, (uint32_t)gl, &fn);
     const uint32_t *src = fz ? fz : w; size_t sn = fz ? fn : nw;
@@ -56,6 +57,22 @@ static int convert(const uint32_t *w, size_t nw, int gl, const char *tag, vka_me
         CHECK(count_op(o, on, 5294) == 0 && count_op(o, on, 5295) == 0, "%s: no OpEmitMeshTasksEXT / OpSetMeshOutputsEXT", tag);
         CHECK(count_dec(o, on, 5271) == 0, "%s: no PerPrimitiveEXT", tag);
         ok = validate(o, on, tag); CHECK(ok, "%s: converted module valid", tag);
+        int nsh = count_op(o, on, 345);
+        size_t sln = 0; uint32_t add_b = 0; char serr[256] = "";
+        uint32_t *sl = vka_memu_shuffle_lds(o, on, 32768, &sln, &add_b, serr, sizeof serr);
+        CHECK(!serr[0], "%s: shuffle_lds no error (%s)", tag, serr);
+        if (sl) {
+            if (!gl) { g_slds_mods++; g_slds_shufs += nsh; }
+            CHECK(add_b >= 1024, "%s: shuffle_lds added_bytes (%u)", tag, add_b);
+            CHECK(count_op(sl, sln, 345) == 0, "%s: all shuffles rewritten (%d left)", tag, count_op(sl, sln, 345));
+            char ts[200]; snprintf(ts, sizeof ts, "%s_slds", tag);
+            int vok = validate(sl, sln, ts); CHECK(vok, "%s: shuffle_lds module valid", tag);
+            if (!vok) ok = 0;
+            if (out) dump(tag, "slds", sl, sln);
+            free(sl);
+        } else {
+            CHECK(nsh == 0, "%s: had %d shuffles but shuffle_lds returned NULL", tag, nsh);
+        }
         free(o);
     }
     if (ok && !L->task) {
@@ -113,10 +130,71 @@ static void t_feeds(void) {
     CHECK(vka_memu_fs_input_locs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, &in) && in == 0, "a mesh module has no user inputs");
 }
 
+// Unit test for vka_memu_shuffle_lds: a minimal GLCompute SPIR-V 1.4 module with 3 shuffles in one block (two of the same uint value, one via float OpBitcast,
+// plus one of a second uint value) -> 2 stores/barriers + 1 trailing barrier = 3 barriers total (not 4), 0 shuffles left, valid under spirv-val --target-env vulkan1.3
+static void t_shuffle_lds(void) {
+    static const uint32_t spv[] = {
+        // Header: SPIR-V 1.4, bound 24
+        0x07230203, 0x00010400, 0, 24, 0,
+        // OpCapability Shader, GroupNonUniform, GroupNonUniformShuffle
+        2u << 16 | 17, 1,
+        2u << 16 | 17, 61,
+        2u << 16 | 17, 65,
+        // OpMemoryModel Logical GLSL450
+        3u << 16 | 14, 0, 1,
+        // OpEntryPoint GLCompute %1 "main" %2
+        6u << 16 | 15, 5, 1, 0x6e69616du, 0, 2,
+        // OpExecutionMode %1 LocalSize 32 1 1
+        6u << 16 | 16, 1, 17, 32, 1, 1,
+        // OpDecorate %2 BuiltIn SubgroupLocalInvocationId (41)
+        4u << 16 | 71, 2, 11, 41,
+        // Types & constants
+        2u << 16 | 19, 3,             // %3 = void
+        3u << 16 | 33, 4, 3,          // %4 = fn () -> void
+        4u << 16 | 21, 5, 32, 0,      // %5 = u32
+        3u << 16 | 22, 6, 32,         // %6 = f32
+        4u << 16 | 32, 7, 1, 5,       // %7 = ptr Input u32
+        4u << 16 | 43, 5, 8, 3,       // %8 = u32(3) ScopeSubgroup
+        4u << 16 | 43, 5, 9, 0,       // %9 = u32(0)
+        4u << 16 | 43, 5, 10, 1,      // %10 = u32(1)
+        4u << 16 | 43, 5, 11, 7,      // %11 = u32(7)
+        // Global variable: %2 = SubgroupLocalInvocationId
+        4u << 16 | 59, 7, 2, 1,
+        // Function %1
+        5u << 16 | 54, 3, 1, 0, 4,
+        2u << 16 | 248, 12,
+        4u << 16 | 61, 5, 13, 2,          // %13 = Load u32 %2 (lane)
+        5u << 16 | 128, 5, 14, 13, 11,    // %14 = IAdd %13 + 7 (val A)
+        6u << 16 | 345, 5, 15, 8, 14, 9,  // %15 = Shuffle %14, lane 0 (stores row 0 + barrier)
+        4u << 16 | 124, 6, 16, 14,        // %16 = Bitcast f32 %14 (same canonical value A!)
+        6u << 16 | 345, 6, 17, 8, 16, 10, // %17 = Shuffle %16, lane 1 (reuses row 0! no store/barrier)
+        4u << 16 | 124, 5, 18, 17,        // %18 = Bitcast u32 %17
+        5u << 16 | 128, 5, 19, 15, 18,    // %19 = IAdd %15 + %18 (val B)
+        6u << 16 | 345, 5, 20, 8, 19, 9,  // %20 = Shuffle %19, lane 0 (stores row 1 + barrier)
+        1u << 16 | 253,                   // OpReturn (emits trailing barrier)
+        1u << 16 | 56,                    // OpFunctionEnd
+    };
+    char err[256] = ""; size_t on = 0; uint32_t add_b = 0;
+    CHECK(validate(spv, sizeof spv / 4, "shuf_in"), "synthetic shuffle fixture valid");
+    uint32_t *o = vka_memu_shuffle_lds(spv, sizeof spv / 4, 32768, &on, &add_b, err, sizeof err);
+    CHECK(o && !err[0], "shuffle_lds rewrote synthetic module (%s)", err);
+    if (o) {
+        CHECK(add_b == 1024, "32 threads -> 1024 B workgroup scratch (got %u)", add_b);
+        CHECK(count_op(o, on, 345) == 0, "0 OpGroupNonUniformShuffle remaining (got %d)", count_op(o, on, 345));
+        CHECK(count_op(o, on, 224) == 3, "3 barriers (row0 store + row1 store + trailing; bitcast reused row0), got %d", count_op(o, on, 224));
+        CHECK(validate(o, on, "shuf_out"), "rewritten synthetic shuffle module valid");
+        free(o);
+    }
+    // Budget too small: returns NULL with empty err
+    uint32_t *ob = vka_memu_shuffle_lds(spv, sizeof spv / 4, 512, &on, &add_b, err, sizeof err);
+    CHECK(!ob && !err[0] && add_b == 0, "over shared_max budget returns NULL cleanly");
+}
+
 int main(void) {
     g_val = system("spirv-val --version >/dev/null 2>&1") == 0;
     t_order();
     t_feeds();
+    t_shuffle_lds();
     char err[256]; vka_memu_layout L; size_t on;
     // The layouts
     CHECK(vka_memu_layout_of(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, &L, err, sizeof err), "triangle mesh layout (%s)", err);
@@ -190,8 +268,8 @@ int main(void) {
             }
             free(w);
         }
-        printf("t_android_memu: %s: %d task and %d mesh modules converted (%d indexed, %d points, %d with per-primitive values), %d pixel shaders made flat; %d refused, %d failed\n",
-               lp, nt, nm, nidx, npts, nprim, nf, refused, bad);
+        printf("t_android_memu: %s: %d task and %d mesh modules converted (%d indexed, %d points, %d with per-primitive values), %d pixel shaders made flat; %d shuffle_lds (%d shuffles); %d refused, %d failed\n",
+               lp, nt, nm, nidx, npts, nprim, nf, g_slds_mods, g_slds_shufs, refused, bad);
         CHECK(!bad, "every module of the library converts and validates");
         vka_shlib_close(&S);
     }

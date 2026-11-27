@@ -24,26 +24,27 @@
 
 enum {
     OpNop = 0, OpUndef = 1, OpSource = 3, OpName = 5, OpMemberName = 6, OpString = 7, OpLine = 8, OpExtension = 10, OpExtInstImport = 11, OpExtInst = 12, OpMemoryModel = 14,
-    OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28,
-    OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43,
+    OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeMatrix = 24,
+    OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43,
     OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62, OpCopyMemory = 63, OpCopyMemorySized = 64,
     OpAccessChain = 65, OpInBoundsAccessChain = 66, OpPtrAccessChain = 67, OpDecorate = 71, OpMemberDecorate = 72, OpCompositeConstruct = 80, OpCompositeExtract = 81,
-    OpImageWrite = 99, OpBitcast = 124, OpIAdd = 128, OpISub = 130, OpIMul = 132, OpUDiv = 134, OpUMod = 137, OpLogicalAnd = 167, OpSelect = 169, OpIEqual = 170,
-    OpINotEqual = 171, OpULessThan = 176, OpULessThanEqual = 178, OpShiftRightLogical = 194, OpBitwiseAnd = 199, OpControlBarrier = 224, OpMemoryBarrier = 225,
+    OpCopyObject = 83, OpImageWrite = 99, OpBitcast = 124, OpIAdd = 128, OpISub = 130, OpIMul = 132, OpUDiv = 134, OpUMod = 137, OpLogicalAnd = 167, OpSelect = 169,
+    OpIEqual = 170, OpINotEqual = 171, OpULessThan = 176, OpULessThanEqual = 178, OpShiftRightLogical = 194, OpBitwiseAnd = 199, OpControlBarrier = 224, OpMemoryBarrier = 225,
     OpAtomicStore = 228, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253,
-    OpReturnValue = 254, OpUnreachable = 255, OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332, OpTerminateInvocation = 4416,
-    OpEmitMeshTasksEXT = 5294, OpSetMeshOutputsEXT = 5295, OpDemoteToHelperInvocation = 5380, OpDecorateString = 5632, OpMemberDecorateString = 5633,
+    OpReturnValue = 254, OpUnreachable = 255, OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332, OpGroupNonUniformShuffle = 345,
+    OpTerminateInvocation = 4416, OpEmitMeshTasksEXT = 5294, OpSetMeshOutputsEXT = 5295, OpDemoteToHelperInvocation = 5380, OpDecorateString = 5632, OpMemberDecorateString = 5633,
 };
 enum { SCUniformConstant = 0, SCInput = 1, SCOutput = 3, SCWorkgroup = 4, SCPrivate = 6, SCFunction = 7, SCPushConstant = 9, SCStorageBuffer = 12, SCTaskPayload = 5402 };
 enum { DecBlock = 2, DecArrayStride = 6, DecBuiltIn = 11, DecFlat = 14, DecInvariant = 18, DecNonWritable = 24, DecLocation = 30, DecBinding = 33, DecDescriptorSet = 34,
        DecOffset = 35, DecNoContraction = 42, DecPerPrimitive = 5271 };
 // Floating-point arithmetic whose result NoContraction may decorate: OpFNegate, OpFAdd, OpFSub, OpFMul, OpFDiv, OpFRem, OpFMod, the vector and matrix products, OpDot
 static int fp_arith(uint32_t op) { return op == 127 || op == 129 || op == 131 || op == 133 || op == 136 || op == 140 || op == 141 || (op >= 142 && op <= 148); }
-enum { BIPosition = 0, BIPointSize = 1, BIClipDistance = 3, BICullDistance = 4, BINumWorkgroups = 24, BIWorkgroupId = 26, BILocalInvocationIndex = 29, BIVertexIndex = 42,
+enum { BIPosition = 0, BIPointSize = 1, BIClipDistance = 3, BICullDistance = 4, BINumWorkgroups = 24, BIWorkgroupId = 26, BILocalInvocationIndex = 29,
+       BISubgroupSize = 36, BISubgroupId = 40, BISubgroupLocalInvocationId = 41, BIVertexIndex = 42,
        BIPrimitivePointIndices = 5294, BIPrimitiveLineIndices = 5295, BIPrimitiveTriangleIndices = 5296, BICullPrimitive = 5299 };
 enum { EMVertex = 0, EMFragment = 4, EMGLCompute = 5, EMTask = 5364, EMMesh = 5365 };
 enum { XMOutputVertices = 26, XMOutputPoints = 27, XMLocalSize = 17, XMOutputLines = 5269, XMOutputPrimitives = 5270, XMOutputTriangles = 5298 };
-enum { CapShader = 1, CapMeshShading = 5283 };
+enum { CapShader = 1, CapGroupNonUniform = 61, CapMeshShading = 5283 };
 
 #define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
 
@@ -716,4 +717,245 @@ int vka_memu_fs_input_locs(const uint32_t *w, size_t nw, uint64_t *mask) {
     mod_free(&m);
     if (!ok) *mask = 0;
     return ok;
+}
+
+// ---------- Subgroup shuffles through workgroup memory (compute form) ----------
+static uint32_t type_bytes(const mod_t *m, uint32_t t, int depth) {
+    if (depth > 16) return ~0u;
+    uint32_t op = T_op(m, t); if (!op) return ~0u;
+    const uint32_t *d = T_w(m, t);
+    if (op == OpTypeInt || op == OpTypeFloat) return d[2] >= 8 ? d[2] / 8u : ~0u;
+    if (op == OpTypeBool) return 4u;
+    if (op == OpTypeVector || op == OpTypeMatrix) {
+        uint32_t e = type_bytes(m, d[2], depth + 1);
+        return e == ~0u || !d[3] || e > (~0u - 1u) / d[3] ? ~0u : e * d[3];
+    }
+    if (op == OpTypeArray) {
+        uint32_t el = 0, len = array_len(m, t, &el); if (!len) return ~0u;
+        uint32_t e = type_bytes(m, el, depth + 1);
+        return e == ~0u || e > (~0u - 1u) / len ? ~0u : e * len;
+    }
+    if (op == OpTypeStruct) {
+        uint32_t nm = (d[0] >> 16) - 2u, sum = 0;
+        for (uint32_t k = 0; k < nm; k++) {
+            uint32_t e = type_bytes(m, d[2 + k], depth + 1);
+            if (e == ~0u || e > (~0u - 16u) - sum) return ~0u;
+            sum += e;
+        }
+        return (sum + 15u) & ~15u;
+    }
+    return ~0u;
+}
+static int workgroup_bytes(const mod_t *m, uint32_t *out) {
+    uint64_t sum = 0;
+    for (size_t i = 5; i < m->first_fn;) {
+        uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16;
+        if (op == OpVariable && len >= 4 && m->w[i + 3] == SCWorkgroup) {
+            uint32_t pe = ptr_pointee(m, m->w[i + 1], NULL), b = type_bytes(m, pe, 0);
+            if (b == ~0u || sum + b > UINT32_MAX) return 0;
+            sum += b;
+        }
+        i += len;
+    }
+    *out = (uint32_t)sum;
+    return 1;
+}
+static int shuf_ok(const mod_t *m, const uint32_t *x, uint32_t len) {
+    if (len != 6) return 0;
+    int sk = scalar_kind(m, x[1]);
+    if (sk != 'u' && sk != 'i' && sk != 'f') return 0;
+    if (x[3] >= m->bound || !m->isc[x[3]] || m->cval[x[3]] != 3u) return 0;   // ScopeSubgroup
+    int lsk = x[5] < m->bound ? scalar_kind(m, m->rtype[x[5]]) : 0;
+    return lsk == 'u' || lsk == 'i';
+}
+uint32_t *vka_memu_shuffle_lds(const uint32_t *w, size_t nw, uint32_t shared_max, size_t *out_nw, uint32_t *added_bytes, char *err, size_t errn) {
+    mod_t m; bld_t B; memset(&B, 0, sizeof B); sb_t A = {0}, O = {0};
+    uint8_t *exch = NULL, *is_fvar = NULL;
+    uint32_t *canon = NULL, *fvar_val = NULL, *fvar_gen = NULL;
+    struct { uint32_t caller, callee; } *edges = NULL; size_t nedges = 0, cap_edges = 0;
+    err[0] = 0; if (added_bytes) *added_bytes = 0;
+    if (!mod_read(&m, w, nw, err, errn)) { mod_free(&m); return NULL; }
+    if (m.model != EMGLCompute) goto nope;
+    uint32_t lx = m.local[0] ? m.local[0] : 1u, ly = m.local[1] ? m.local[1] : 1u, lz = m.local[2] ? m.local[2] : 1u;
+    uint64_t th64 = (uint64_t)lx * ly * lz;
+    if (!th64 || th64 > 65536u) goto nope;
+    uint32_t words = (((uint32_t)th64 + 127u) / 128u) * 128u, add_b = 8u * words;
+    uint32_t used = 0;
+    if (!workgroup_bytes(&m, &used) || (uint64_t)used + add_b > shared_max) goto nope;
+
+    // Pass 1: find eligible 32-bit subgroup shuffles and functions that execute one (directly or through a call)
+    exch = calloc(m.bound, 1); if (!exch) FAIL("out of memory");
+    uint32_t nshuf = 0, cur_fn = 0;
+    for (size_t i = m.first_fn; i < m.n;) {
+        uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
+        if (op == OpFunction && len >= 3 && x[2] < m.bound) cur_fn = x[2];
+        else if (op == OpFunctionEnd) cur_fn = 0;
+        else if (op == OpGroupNonUniformShuffle && shuf_ok(&m, x, len)) { nshuf++; if (cur_fn) exch[cur_fn] = 1; }
+        else if (op == OpFunctionCall && len >= 4 && cur_fn && x[3] < m.bound) {
+            if (nedges == cap_edges) {
+                size_t nc = cap_edges ? cap_edges * 2 : 64;
+                void *p = realloc(edges, nc * sizeof *edges); if (!p) FAIL("out of memory");
+                edges = p; cap_edges = nc;
+            }
+            edges[nedges].caller = cur_fn; edges[nedges].callee = x[3]; nedges++;
+        }
+        i += len;
+    }
+    if (!nshuf) goto nope;
+    for (int chg = 1; chg;) {
+        chg = 0;
+        for (size_t k = 0; k < nedges; k++) if (exch[edges[k].callee] && !exch[edges[k].caller]) { exch[edges[k].caller] = 1; chg = 1; }
+    }
+
+    // Existing capability and subgroup built-in input variables
+    int has_cap_gnu = 0; size_t last_cap = 0;
+    uint32_t sgid_var = 0, sgid_ty = 0, sgsz_var = 0, sgsz_ty = 0, sgl_var = 0, sgl_ty = 0;
+    for (size_t i = 5; i < m.first_fn;) {
+        uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
+        if (op == OpCapability) { last_cap = i; if (len >= 2 && x[1] == CapGroupNonUniform) has_cap_gnu = 1; }
+        else if (op == OpVariable && len >= 4 && x[3] == SCInput && x[2] < m.bound) {
+            uint32_t id = x[2], pe = ptr_pointee(&m, x[1], NULL);
+            int32_t bi = m.bi[id];
+            if (bi == BISubgroupId) { sgid_var = id; sgid_ty = pe; }
+            else if (bi == BISubgroupSize) { sgsz_var = id; sgsz_ty = pe; }
+            else if (bi == BISubgroupLocalInvocationId) { sgl_var = id; sgl_ty = pe; }
+        }
+        i += len;
+    }
+    if ((sgid_var && scalar_kind(&m, sgid_ty) != 'u' && scalar_kind(&m, sgid_ty) != 'i')
+        || (sgsz_var && scalar_kind(&m, sgsz_ty) != 'u' && scalar_kind(&m, sgsz_ty) != 'i')
+        || (sgl_var && scalar_kind(&m, sgl_ty) != 'u' && scalar_kind(&m, sgl_ty) != 'i')) goto nope;
+
+    // New types, constants, workgroup scratch array (2 alternating rows), and any missing subgroup built-ins
+    B.m = &m; B.next = m.bound;
+    B.t_u32 = ty(&B, OpTypeInt, 32, 0, 0, 2);
+    uint32_t c_2w = cu(&B, 2u * words), c_w = cu(&B, words), c_scope_sg = cu(&B, 3u), c_sem_wg = cu(&B, 0x108u);
+    uint32_t t_arr = ty(&B, OpTypeArray, B.t_u32, c_2w, 0, 2);
+    uint32_t p_arr = ptr(&B, SCWorkgroup, t_arr), p_wg_u32 = ptr(&B, SCWorkgroup, B.t_u32);
+    uint32_t xs = gvar(&B, p_arr, SCWorkgroup);
+    uint32_t add_ifc[4] = {0}; int nadd = 0;
+    if (m.w[1] >= 0x00010400u) add_ifc[nadd++] = xs;
+    if (!sgid_var || !sgsz_var || !sgl_var) {
+        uint32_t p_in_u32 = ptr(&B, SCInput, B.t_u32);
+        if (!sgid_var) { sgid_var = gvar(&B, p_in_u32, SCInput); sgid_ty = B.t_u32; INS(&A, OpDecorate, sgid_var, DecBuiltIn, BISubgroupId); add_ifc[nadd++] = sgid_var; }
+        if (!sgsz_var) { sgsz_var = gvar(&B, p_in_u32, SCInput); sgsz_ty = B.t_u32; INS(&A, OpDecorate, sgsz_var, DecBuiltIn, BISubgroupSize); add_ifc[nadd++] = sgsz_var; }
+        if (!sgl_var) { sgl_var = gvar(&B, p_in_u32, SCInput); sgl_ty = B.t_u32; INS(&A, OpDecorate, sgl_var, DecBuiltIn, BISubgroupLocalInvocationId); add_ifc[nadd++] = sgl_var; }
+    }
+
+    // Header and declarations
+    sb_raw(&O, m.w, 5);
+    int cap_done = has_cap_gnu;
+    for (size_t i = 5; i < m.first_fn;) {
+        size_t pos = i;
+        uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
+        i += len;
+        if (!cap_done && !last_cap && op != OpCapability) { INS(&O, OpCapability, CapGroupNonUniform); cap_done = 1; }
+        if (pos == m.ep && op == OpEntryPoint && nadd) {
+            size_t sw = strlen((const char *)(x + 3)) / 4 + 1;
+            uint32_t *ifc = malloc((len + 8) * 4); if (!ifc) FAIL("out of memory");
+            uint32_t ni = 0;
+            for (size_t k = 3 + sw; k < len; k++) ifc[ni++] = x[k];
+            for (int k = 0; k < nadd; k++) { int dup = 0; for (uint32_t j = 0; j < ni; j++) dup |= ifc[j] == add_ifc[k]; if (!dup) ifc[ni++] = add_ifc[k]; }
+            sb_str_ins(&O, OpEntryPoint, x + 1, 2, (const char *)(x + 3), ifc, ni);
+            free(ifc);
+            continue;
+        }
+        if (A.n && (op == OpTypeFunction || type_decl(op) || op == OpConstant || op == OpVariable || (op >= 41 && op <= 52) || op == OpUndef || op == OpLine || op == OpNoLine || op == OpExtInst)) {
+            sb_raw(&O, A.w, A.n); A.n = 0;
+        }
+        sb_raw(&O, x, len);
+        if (!cap_done && pos == last_cap) { INS(&O, OpCapability, CapGroupNonUniform); cap_done = 1; }
+    }
+    if (A.n) { sb_raw(&O, A.w, A.n); A.n = 0; }
+    size_t tpos = O.n;
+
+    // Pass 2: rewrite eligible shuffles in function bodies with two alternating LDS rows and block-local value reuse
+    canon = malloc(m.bound * 4); is_fvar = calloc(m.bound, 1); fvar_val = calloc(m.bound, 4); fvar_gen = calloc(m.bound, 4);
+    if (!canon || !is_fvar || !fvar_val || !fvar_gen) FAIL("out of memory");
+    for (uint32_t k = 0; k < m.bound; k++) canon[k] = k;
+    uint32_t rows[2] = {0, 0}, sg_base0 = 0, sg_base1 = 0, sgl_val = 0, gen = 1;
+    int dirty[2] = {0, 0};
+    fn_t f = {&B, &O};
+    for (size_t i = m.first_fn; i < m.n;) {
+        uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
+        i += len;
+        if (op == OpLabel || op == OpFunctionEnd) {
+            rows[0] = rows[1] = 0; dirty[0] = dirty[1] = 0; sg_base0 = sg_base1 = sgl_val = 0; gen++;
+            sb_raw(&O, x, len);
+            continue;
+        }
+        if (op == OpSelectionMerge || op == OpLoopMerge || op == OpBranch || op == OpBranchConditional || op == OpSwitch
+            || op == OpReturn || op == OpReturnValue || op == OpUnreachable || op == OpKill || op == OpTerminateInvocation) {
+            if (dirty[0] || dirty[1]) INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg);
+            rows[0] = rows[1] = 0; dirty[0] = dirty[1] = 0;
+            sb_raw(&O, x, len);
+            continue;
+        }
+        if (op == OpFunctionCall) {
+            gen++;
+            if (len >= 4 && x[3] < m.bound && exch[x[3]]) {
+                if (dirty[0] || dirty[1]) INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg);
+                rows[0] = rows[1] = 0; dirty[0] = dirty[1] = 0;
+            }
+            sb_raw(&O, x, len);
+            continue;
+        }
+        if (op == OpVariable && len >= 4 && x[3] == SCFunction && x[2] < m.bound && scalar_kind(&m, ptr_pointee(&m, x[1], NULL))) is_fvar[x[2]] = 1;
+        else if (op == OpStore && len >= 3 && x[1] < m.bound && is_fvar[x[1]] && x[2] < m.bound) { fvar_val[x[1]] = canon[x[2]]; fvar_gen[x[1]] = gen; }
+        else if (op == OpLoad && len >= 4 && x[2] < m.bound && x[3] < m.bound && is_fvar[x[3]] && fvar_gen[x[3]] == gen) canon[x[2]] = fvar_val[x[3]];
+        else if ((op == OpBitcast || op == OpCopyObject) && len >= 4 && x[2] < m.bound && x[3] < m.bound) canon[x[2]] = canon[x[3]];
+
+        if (op == OpGroupNonUniformShuffle && shuf_ok(&m, x, len)) {
+            uint32_t res_ty = x[1], res_id = x[2], val = x[4], lane = x[5];
+            uint32_t key = val < m.bound ? canon[val] : val;
+            if (!sg_base0) {
+                uint32_t idv = ld(&f, sgid_ty, sgid_var);
+                if (sgid_ty != B.t_u32) idv = op1(&f, OpBitcast, B.t_u32, idv);
+                uint32_t szv = ld(&f, sgsz_ty, sgsz_var);
+                if (sgsz_ty != B.t_u32) szv = op1(&f, OpBitcast, B.t_u32, szv);
+                sg_base0 = op2(&f, OpIMul, B.t_u32, idv, szv);
+            }
+            int row = rows[0] == key ? 0 : rows[1] == key ? 1 : -1;
+            uint32_t base;
+            if (row < 0) {
+                if (dirty[0] && dirty[1]) { INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg); dirty[0] = dirty[1] = 0; }
+                if (!dirty[0] && !rows[0]) row = 0;
+                else if (!dirty[1] && !rows[1]) row = 1;
+                else row = !dirty[0] ? 0 : 1;
+                if (row == 1 && !sg_base1) sg_base1 = op2(&f, OpIAdd, B.t_u32, sg_base0, c_w);
+                base = row == 0 ? sg_base0 : sg_base1;
+                if (!sgl_val) {
+                    sgl_val = ld(&f, sgl_ty, sgl_var);
+                    if (sgl_ty != B.t_u32) sgl_val = op1(&f, OpBitcast, B.t_u32, sgl_val);
+                }
+                uint32_t vu = res_ty == B.t_u32 ? val : op1(&f, OpBitcast, B.t_u32, val);
+                INS(&O, OpStore, chain1(&f, p_wg_u32, xs, op2(&f, OpIAdd, B.t_u32, base, sgl_val)), vu);
+                INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg);
+                rows[row] = key; dirty[0] = dirty[1] = 0;
+            } else {
+                base = row == 0 ? sg_base0 : sg_base1;
+            }
+            dirty[row] = 1;
+            uint32_t lu = scalar_kind(&m, m.rtype[lane]) == 'u' ? lane : op1(&f, OpBitcast, B.t_u32, lane);
+            uint32_t ptr_r = chain1(&f, p_wg_u32, xs, op2(&f, OpIAdd, B.t_u32, base, lu));
+            if (res_ty == B.t_u32) INS(&O, OpLoad, B.t_u32, res_id, ptr_r);
+            else { uint32_t raw = ld(&f, B.t_u32, ptr_r); INS(&O, OpBitcast, res_ty, res_id, raw); }
+            continue;
+        }
+        sb_raw(&O, x, len);
+    }
+
+    if (B.T.oom || O.oom || A.oom) FAIL("out of memory");
+    {
+        uint32_t *o = malloc((O.n + B.T.n) * 4); if (!o) FAIL("out of memory");
+        memcpy(o, O.w, tpos * 4); memcpy(o + tpos, B.T.w, B.T.n * 4); memcpy(o + tpos + B.T.n, O.w + tpos, (O.n - tpos) * 4);
+        o[3] = B.next; *out_nw = O.n + B.T.n;
+        if (added_bytes) *added_bytes = add_b;
+        free(O.w); free(A.w); free(B.T.w); free(exch); free(edges); free(canon); free(is_fvar); free(fvar_val); free(fvar_gen); mod_free(&m);
+        return o;
+    }
+nope:
+fail:
+    free(O.w); free(A.w); free(B.T.w); free(exch); free(edges); free(canon); free(is_fvar); free(fvar_val); free(fvar_gen); mod_free(&m);
+    return NULL;
 }

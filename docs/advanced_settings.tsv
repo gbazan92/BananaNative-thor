@@ -670,6 +670,7 @@ DM_VK_MESH_EMU_COND	developer	Graphics			text			both
 DM_VK_MESH_EMU_MB	developer	Graphics			text			both							
 DM_VK_MESH_EMU_RESET	developer	Graphics			text			both							
 DM_VK_MESH_EMU_RT	developer	Graphics			text			both							
+DM_VK_MESH_EMU_SHUFFLE_LDS	developer	Graphics			text		1 (shuffles through workgroup memory) with Turnip, 0 with other drivers	both							
 DM_VK_MESH_EMU_TRIM	developer	Graphics			text			both							
 DM_VK_MESH_IND	developer	Graphics			text			both							
 DM_VK_MESH_LOG	developer	Diagnostics			text			both							

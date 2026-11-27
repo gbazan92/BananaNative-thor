@@ -39,6 +39,10 @@ void vka_memu_rec_mesh(const vka_memu_layout *L, uint32_t rec[32]);
 // the draw pairs with never reads it (vka_memu.c vka_memu_cs_of), so the driver drops its arithmetic too. Position, PointSize, the indices and the cull flag always stay
 #define VKA_MEMU_KEEP_ALL (~0ull)
 uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_nw, char *err, size_t errn);
+// Rewrites 32-bit ScopeSubgroup OpGroupNonUniformShuffle in a GLCompute module to two alternating rows of Workgroup memory (for drivers without an arbitrary-index
+// shuffle instruction, e.g. Turnip/ir3). shared_max is maxComputeSharedMemorySize (bytes). malloc'd (*out_nw words; *added_bytes = workgroup bytes added if non-NULL),
+// or NULL with err empty when there are no eligible shuffles or adding the rows would exceed shared_max (NULL with err set on error)
+uint32_t *vka_memu_shuffle_lds(const uint32_t *w, size_t nw, uint32_t shared_max, size_t *out_nw, uint32_t *added_bytes, char *err, size_t errn);
 // The vertex shader that draws a mesh layout's arena words: indexed (VertexIndex = the arena vertex) or expanded (VertexIndex = slot x DRAWV + primitive x corners +
 // corner), with Position (Invariant), PointSize for points, every per-vertex location, and every per-primitive location as an output of each of its corners. Set 0
 // binding VKA_MEMU_ARENA_BINDING. malloc'd (*out_nw words), NULL with the reason in err

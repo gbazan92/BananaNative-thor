@@ -63,16 +63,32 @@ static vka_shader *derive(vka_shader *s, const dmsh_vk_entry *e, VkShaderModule 
     return v;
 }
 #define VKA_MEMU_KEY_TRIM 0x5452494d00000000ull
+static int memu_shuffle_lds(void) { return VKA_ENV("DM_VK_MESH_EMU_SHUFFLE_LDS", V.driver_id == VK_DRIVER_ID_MESA_TURNIP); }
 static vka_shader *cs_make(vka_shader *s, vka_memu_sh *d, int gl, uint64_t keep) {
     char err[256] = ""; size_t nb = 0, fn = 0, on = 0;
     uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
     uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
     uint32_t *o = w ? vka_memu_cs(fz ? fz : w, fz ? fn : nb / 4, keep, &on, err, sizeof err) : NULL;
+    int slds = 0; uint32_t add_b = 0;
+    if (o && memu_shuffle_lds()) {
+        char serr[256] = ""; size_t sn = 0;
+        uint32_t *sl = vka_memu_shuffle_lds(o, on, V.props.limits.maxComputeSharedMemorySize, &sn, &add_b, serr, sizeof serr);
+        if (sl) {
+            free(o); o = sl; on = sn; slds = 1;
+            static _Atomic int ns;
+            if (atomic_fetch_add(&ns, 1) < 8) VLOG("%s shader %016llx: compute subgroup shuffles through workgroup memory (+%u B; DM_VK_MESH_EMU_SHUFFLE_LDS=0 turns it off)",
+                                                   stage_name(s->e->stage), (unsigned long long)s->key, add_b);
+        } else if (serr[0]) {
+            static _Atomic int ne;
+            if (atomic_fetch_add(&ne, 1) < 8) VRED("%s shader %016llx: shuffle_lds skipped (%s)", stage_name(s->e->stage), (unsigned long long)s->key, serr);
+        }
+    }
     VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
     free(w); free(fz); free(o);
     if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form%s not made (%s)%s", stage_name(s->e->stage), (unsigned long long)s->key, keep == VKA_MEMU_KEEP_ALL ? "" : " (trimmed)", err[0] ? err : "vkCreateShaderModule failed", keep == VKA_MEMU_KEEP_ALL ? "; its draws are skipped" : "; the whole form is used"); return NULL; }
-    dmsh_vk_entry *e = malloc(sizeof *e); *e = d->ce; e->key = s->key ^ VKA_MEMU_KEY_CS ^ (gl ? VKA_MEMU_KEY_GL : 0);
+    dmsh_vk_entry *e = malloc(sizeof *e); *e = d->ce; e->key = s->key ^ VKA_MEMU_KEY_CS ^ (gl ? VKA_MEMU_KEY_GL : 0) ^ (slds ? VKA_MEMU_KEY_SLDS : 0);
     if (keep != VKA_MEMU_KEEP_ALL) e->key ^= VKA_MEMU_KEY_TRIM ^ (keep + 1) * 0x9e3779b97f4a7c15ull;   // (its own key: the pipeline cache and the prewarm list tell them apart)
+    e->shared += add_b;
     e->flags &= (uint16_t)~DMSH_VK_F_GL_DEPTH;   // (the depth convention is in the module)
     vka_shader *v = derive(s, e, mod, 1);
     return v;
@@ -117,18 +133,10 @@ vka_shader *vka_memu_cs_of(vka_shader *s, int gl) {
     gl = gl && (s->e->flags & DMSH_VK_F_GL_DEPTH) ? 1 : 0;
     pthread_mutex_lock(&g_mu); vka_shader *have = d->cs[gl]; pthread_mutex_unlock(&g_mu);
     if (have) return have;
-    char err[256] = ""; size_t nb = 0, fn = 0, on = 0;
-    uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
-    uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
-    uint32_t *o = w ? vka_memu_cs(fz ? fz : w, fz ? fn : nb / 4, VKA_MEMU_KEEP_ALL, &on, err, sizeof err) : NULL;
-    VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
-    free(w); free(fz); free(o);
-    if (!mod) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form not made (%s); its draws are skipped", stage_name(s->e->stage), (unsigned long long)s->key, err[0] ? err : "vkCreateShaderModule failed"); return NULL; }
-    dmsh_vk_entry *e = malloc(sizeof *e); *e = d->ce; e->key = s->key ^ VKA_MEMU_KEY_CS ^ (gl ? VKA_MEMU_KEY_GL : 0);
-    e->flags &= (uint16_t)~DMSH_VK_F_GL_DEPTH;   // (the depth convention is in the module)
-    vka_shader *v = derive(s, e, mod, 1);
+    vka_shader *v = cs_make(s, d, gl, VKA_MEMU_KEEP_ALL);
+    if (!v) return NULL;
     pthread_mutex_lock(&g_mu);
-    if (d->cs[gl]) { vka_shader *h = d->cs[gl]; pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, mod, NULL); free(v); free(e); return h; }
+    if (d->cs[gl]) { vka_shader *h = d->cs[gl]; pthread_mutex_unlock(&g_mu); vk.vkDestroyShaderModule(V.dev, v->mods[DMSH_VK_MOD_BASE], NULL); free((void *)v->e); free(v); return h; }
     d->cs[gl] = v; pthread_mutex_unlock(&g_mu);
     return v;
 }
@@ -148,12 +156,13 @@ vka_shader *vka_memu_vs_of(vka_shader *s) {
     return v;
 }
 vka_shader *vka_memu_by_key(uint64_t key) {
-    static const uint64_t tag[3] = {VKA_MEMU_KEY_CS, VKA_MEMU_KEY_CS ^ VKA_MEMU_KEY_GL, VKA_MEMU_KEY_VS};
-    for (int i = 0; i < 3; i++) {
+    static const uint64_t tag[5] = {VKA_MEMU_KEY_CS, VKA_MEMU_KEY_CS ^ VKA_MEMU_KEY_GL, VKA_MEMU_KEY_CS ^ VKA_MEMU_KEY_SLDS, VKA_MEMU_KEY_CS ^ VKA_MEMU_KEY_GL ^ VKA_MEMU_KEY_SLDS, VKA_MEMU_KEY_VS};
+    for (int i = 0; i < 5; i++) {
         uint64_t k = key ^ tag[i];
         if (!vka_shader_lib_has(k)) continue;
         vka_shader *s = vka_shader_by_key(k); if (!s || !s->e || s->e->stage < DMSH_VK_STAGE_TS) continue;
-        return i < 2 ? vka_memu_cs_of(s, i == 1) : vka_memu_vs_of(s);
+        vka_shader *v = i < 4 ? vka_memu_cs_of(s, i & 1) : vka_memu_vs_of(s);
+        return v && v->key == key ? v : NULL;
     }
     return NULL;
 }
