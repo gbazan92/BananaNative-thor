@@ -66,6 +66,11 @@ static int placed_memory_probe(PFN_vkGetInstanceProcAddr gipa, VkInstance inst, 
     if (vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2(pd, &features);
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &bda, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q,
                              .enabledExtensionCount = next, .ppEnabledExtensionNames = exts};
+    {   // this may be the process's first device, whose compiler Mesa makes with the options of the moment (vka_ir3opt.h): set them as the replay's device will
+        PFN_vkGetPhysicalDeviceProperties2 gp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
+        VkPhysicalDeviceDriverProperties dp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES}; VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp};
+        if (gp2) { gp2(pd, &p2); void vka_ir3_env(int driver_id, int quiet); vka_ir3_env((int)dp.driverID, 1); }
+    }
     VkDevice dev; if (vkCreateDevice(pd, &dci, NULL, &dev)) { put(o, "memory.placedUsable=0\nmemory.placedProbe=device creation failed\n"); return 0; }   // an untested advertised feature is not passed
 #define D(f) PFN_##f f = (PFN_##f)vkGetDeviceProcAddr(dev, #f);
     D(vkDestroyDevice)   // (the probe's allocation functions are loaded below)
