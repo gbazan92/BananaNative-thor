@@ -7,7 +7,8 @@
 // Mesa reads IR3_SHADER_DEBUG when a device's compiler is made (the logical device), once a process, and adds it to every shader's hash, so a pipeline cache or the
 // pipeline store compiled with the preamble is not taken for one without it. Keyed on the driver ID Turnip reports (MESA_TURNIP, 18), never on its name.
 // Off by default (DM_VK_IR3_NOPREAMBLE=1 turns it on): with the pipeline store warm from a session with preambles, every start compiled the frame's pipelines
-// again and the player saw objects come in with stalls, the second start too (only 86 of the recompiled pipelines were stored again: docs/reference/rendering.md)
+// again and the player saw objects come in with stalls, the second start too: the store counted Turnip's partial cache hits as taken and never put them
+// (docs/reference/shaders.md "Pipelines compiled again at every start while the store counted them as read", fixed since; the switch not measured on again)
 #ifndef VKA_IR3OPT_H
 #define VKA_IR3OPT_H
 #include <stddef.h>

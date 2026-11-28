@@ -91,6 +91,16 @@ int main(void) {
         char cmd[700]; snprintf(cmd, sizeof cmd, "rm -rf %s", d2); if (system(cmd)) {}
     }
 
+    // Whether a stored blob was taken (vkps_probe_first, vkps_taken). Turnip sets the whole pipeline's APPLICATION_PIPELINE_CACHE_HIT when any stage was found in a
+    // cache, so a pipeline whose fragment shader was compiled (Ocarina of Time after an ir3 option change, 2026-11-28: "hit for some stages; vertex 8 ms, fragment
+    // 42 ms", 200 a start) counted as taken and was never put: every start compiled it again
+    CHECK(vkps_probe_first(1, 1, 0) && !vkps_probe_first(0, 1, 0) && !vkps_probe_first(1, 0, 0) && !vkps_probe_first(1, 1, 1),
+          "a cache-only try first: a stored blob, cache control, the caller not asking for it itself");
+    CHECK(!vkps_taken(1, 0, 1, 1, 120000000ull, 20), "tried cache-only and a compile was required: not taken, though the hit bit is set (put)");
+    CHECK(vkps_taken(1, 1, 1, 0, 300000ull, 20), "made cache-only: taken");
+    CHECK(!vkps_taken(0, 0, 1, 1, 120000000ull, 20), "no cache control: the hit bit with a 120 ms make is a stage compiled, not taken");
+    CHECK(vkps_taken(0, 0, 1, 0, 300000ull, 20), "no cache control: made in 0.3 ms with no hit bit (Turnip from the blob) is taken");
+    CHECK(!vkps_taken(0, 0, 0, 1, 300000ull, 20), "no stored blob: never taken");
     char cmd[700]; snprintf(cmd, sizeof cmd, "rm -rf %s", dir); if (system(cmd)) {}
     printf("t_android_pstore: %s\n", fails ? "FAIL" : "ok");
     return fails != 0;
