@@ -2619,11 +2619,29 @@ static VkImageView g_null_view;
 enum { PFB_BYTES = 1 << 17, PFB_RING = 8, PFB_WANT = 1, PFB_NULL = 2, PFB_MADE = 4 };
 static _Atomic int g_pfb = -1;   // -1 not decided; 0 off; 1 on (the bitmap and the ring made)
 static vka_span g_pfb_map, g_pfb_ring;
+static VkBuffer g_pfb_dev_buf; static VkDeviceMemory g_pfb_dev_mem; static _Atomic int g_pfb_need_zero;   // device-local bitmap (zeroed on first command buffer)
 static VkDescriptorSetLayout g_pfb_dsl; static VkDescriptorPool g_pfb_dpool; static VkDescriptorSet g_pfb_set;   // the bitmap's set (made in bindless_init)
 static struct { uint64_t fence; uint32_t n; int busy; } g_pfb_r[PFB_RING];   // (under g_tmu)
 static _Atomic int g_pfb_any;   // the submission being recorded has a draw or dispatch that reads the pool
 static uint8_t *g_pfb_st;   // (under g_tmu) per texture ID: PFB_WANT, PFB_NULL (its slot was last written with the null view)
 static uint64_t g_pfb_nrb, g_pfb_skip, g_pfb_hits, g_pfb_wants, g_pfb_made, g_pfb_made_b, g_pfb_again, g_pfb_logged;   // (under g_tmu)
+static uint64_t g_pfb_last_frame, g_pfb_last_wants; static int g_pfb_last_ntreg, g_pfb_steady;   // steady-state commit throttling (under g_tmu)
+static int pfb_alloc_dev_map(vka_span *out) {
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = PFB_BYTES,
+                             .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+    if (vk.vkCreateBuffer(V.dev, &bi, NULL, &g_pfb_dev_buf)) return 0;
+    VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, g_pfb_dev_buf, &mr);
+    uint32_t t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    if (t == UINT32_MAX) t = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = t};
+    if (t == UINT32_MAX || vk.vkAllocateMemory(V.dev, &ai, NULL, &g_pfb_dev_mem) || vk.vkBindBufferMemory(V.dev, g_pfb_dev_buf, g_pfb_dev_mem, 0)) {
+        if (g_pfb_dev_mem) vk.vkFreeMemory(V.dev, g_pfb_dev_mem, NULL);
+        vk.vkDestroyBuffer(V.dev, g_pfb_dev_buf, NULL); g_pfb_dev_buf = VK_NULL_HANDLE; g_pfb_dev_mem = VK_NULL_HANDLE; return 0;
+    }
+    *out = (vka_span){g_pfb_dev_buf, NULL, 0};
+    atomic_store_explicit(&g_pfb_need_zero, 1, memory_order_release);
+    return 1;
+}
 static int pfb_avail(void) {
     int v = atomic_load(&g_pfb);
     if (v >= 0) return v;
@@ -2643,9 +2661,11 @@ static int pfb_avail(void) {
     if (v) {
         VkDeviceSize al = V.sb_align > 256 ? V.sb_align : 256;
         uint8_t *st = calloc(1u << 20, 1);
-        if (!st || !vka_static(PFB_BYTES, al, &g_pfb_map) || !vka_static((VkDeviceSize)PFB_BYTES * PFB_RING, al, &g_pfb_ring)) { free(st); VRED("texture pool reads: no memory for the bitmap: not reported"); v = 0; }
+        int dev_map = st ? pfb_alloc_dev_map(&g_pfb_map) : 0;
+        if (!st || (!dev_map && !vka_static(PFB_BYTES, al, &g_pfb_map)) || !vka_static((VkDeviceSize)PFB_BYTES * PFB_RING, al, &g_pfb_ring)) { free(st); VRED("texture pool reads: no memory for the bitmap: not reported"); v = 0; }
         else {
-            memset(g_pfb_map.ptr, 0, PFB_BYTES); memset(g_pfb_ring.ptr, 0, (size_t)PFB_BYTES * PFB_RING); g_pfb_st = st;
+            if (!dev_map) memset(g_pfb_map.ptr, 0, PFB_BYTES);
+            memset(g_pfb_ring.ptr, 0, (size_t)PFB_BYTES * PFB_RING); g_pfb_st = st;
             // The bitmap's set (set VKA_POOL_FB_SET of every pipeline layout), written once: made here, at device init, before any module or pipeline layout
             VkDescriptorSetLayoutBinding fb = {VKA_POOL_FB_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, NULL};
             VkDescriptorSetLayoutCreateInfo fli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &fb};
@@ -2662,7 +2682,7 @@ static int pfb_avail(void) {
                 vk.vkUpdateDescriptorSets(V.dev, 1, &w, 0, NULL);
             }
         }
-        if (v) VLOG("texture pool reads: the GPU reports the texture IDs shaders read through the pool (a bitmap in descriptor set %d); their images are made when read and kept while read (DM_VK_POOL_FB=0 off)", VKA_POOL_FB_SET);
+        if (v) VLOG("texture pool reads: the GPU reports the texture IDs shaders read through the pool (%s bitmap in descriptor set %d); their images are made when read and kept while read (DM_VK_POOL_FB=0 off)", dev_map ? "device-local" : "host-visible", VKA_POOL_FB_SET);
     }
     atomic_store(&g_pfb, v);
     pthread_mutex_unlock(&mu);
@@ -2675,11 +2695,24 @@ unsigned vka_tex_pfb_flags(void) {
 void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {
     if (!cb || atomic_load(&g_pfb) <= 0 || !atomic_exchange(&g_pfb_any, 0)) return;
+    int period = VKA_ENV("DM_VK_POOL_FB_PERIOD", 4);
+    if (VKA_ENV("DM_VK_POOL_EAGER", 0)) period = 0;
+    uint64_t frame = vka_frame();
     pthread_mutex_lock(&g_tmu);
+    if (g_ntreg != g_pfb_last_ntreg || g_pfb_wants != g_pfb_last_wants) {
+        g_pfb_last_ntreg = g_ntreg; g_pfb_last_wants = g_pfb_wants; g_pfb_steady = 0;
+    }
+    if (period > 0 && g_pfb_steady >= 4 && frame < g_pfb_last_frame + (uint64_t)period) {
+        atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed);   // keep the bits hot in GPU cache until the next periodic readback
+        pthread_mutex_unlock(&g_tmu);
+        return;
+    }
     uint32_t n = (uint32_t)(((uint64_t)g_ntreg + 31) / 32 * 4), k = PFB_RING; if (n > PFB_BYTES) n = PFB_BYTES;
     for (uint32_t i = 0; i < PFB_RING && k == PFB_RING; i++) if (!g_pfb_r[i].busy) k = i;
     if (!n || k == PFB_RING) { g_pfb_skip++; atomic_store(&g_pfb_any, 1); pthread_mutex_unlock(&g_tmu); return; }   // (every slot waiting: the bits stay for the next submission's copy)
     g_pfb_r[k].fence = fence; g_pfb_r[k].n = n; g_pfb_r[k].busy = 1;
+    g_pfb_last_frame = frame;
+    if (g_pfb_steady < 4) g_pfb_steady++;
     pthread_mutex_unlock(&g_tmu);
     VkMemoryBarrier b0 = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b0, 0, NULL, 0, NULL);
@@ -3386,6 +3419,8 @@ VkSampler vka_samp_default(void) {
 
 void vka_tex_prepare(VkCommandBuffer cb) {
     bindless_init();
+    if (cb && atomic_load_explicit(&g_pfb_need_zero, memory_order_relaxed) && atomic_exchange(&g_pfb_need_zero, 0))
+        vk.vkCmdFillBuffer(cb, g_pfb_map.buf, g_pfb_map.off, PFB_BYTES, 0);   // first submission: zero the device-local bitmap before vka_barrier + draws
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
     pthread_mutex_lock(&g_tmu);
     pfb_consume_locked();   // the texture IDs read through the pool in submissions done: their images stamped used, null slots written again with their images ("Texture pool reads")
