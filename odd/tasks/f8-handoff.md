@@ -22,7 +22,7 @@
 Ver contexto arquitectónico completo en [thor-render-arch.md](thor-render-arch.md) y baseline previo en [f7-handoff.md](f7-handoff.md).
 
 ### Prioridad 1 — Game Compute (`vka_draw.c:3278` / `:3534`: `2.73–8.75 ms/frame`)
-1. **Dispatch `#88` (`50d3050cfa7cded5`):** `3.51 ms` en cámara pesada (`223810.log`, `117` dispatches, `58,985` words, `0` subgroup ops, `953` stores a `Function` vars).
+1. **Dispatch `#88` (`50d3050cfa7cded5`):** ⚠️ **atribución corregida en F8 (ver sección 3): `#88/#93` es UN paso del perfilador con ~100–130 dispatches de muchos shaders, no el costo de `50d3050c`.** Texto original: `3.51 ms` en cámara pesada (`223810.log`, `117` dispatches, `58,985` words, `0` subgroup ops, `953` stores a `Function` vars).
    - `PSO_STATS` en Turnip Gen8 (`0400486024DEC000-20261128-092610.log`): `17,010` instr, `48` regs, `4` waves, `STP=0`/`LDP=0`, **`81` búsquedas binarias `gmem_map` (`pack_64_2x32_split`)** repartidas en `61` llamadas `u2p` sobre `60` bases distintas en `dmsh_vk.lib`.
    - Investigar caché/coalescencia o tabla rápida para lookups repetidos de `gmem_map` (beneficia también a otros compute) y revisar barreras redundantes entre sus `117` dispatches.
 2. **`#147` (`66c383579c983d46` / `5473fbd870e70a60`, `2.26–2.34 ms`, `2040` wg):** filtros separables; revisar tamaño de workgroup, barreras o spills.
@@ -49,8 +49,13 @@ Ver contexto arquitectónico completo en [thor-render-arch.md](thor-render-arch.
 
 ## 3. Estado actual de F8 (actualizar al pausar o terminar)
 
-- **Rama activa:** *(pendiente: crear `f8-compute-and-rp` desde `thor`)*
-- **Último commit:** —
-- **Archivos tocados:** —
-- **Pruebas y mediciones recientes:** —
-- **Próximo paso exacto:** —
+- **Rama activa:** `f8-compute-and-rp` (desde `thor` `ec4fb6a`, sin worktrees). APK de esta rama instalado en la Thor con `./thor/build-test.sh` (2026-11-28 ~11:45).
+- **Último commit:** `91868ed fix(gprof): arm a GPU profile only at a frame's first submission`.
+- **Archivos tocados:** `dm/gfx/vk_android/vka_gprof_arm.h` (nuevo, regla pura), `dm/gfx/vk_android/vka_gprof.c` (`vka_gp_sub_begin`), `dm/host/tests/t_android_gprof_arm.c` (nuevo) + `Makefile`, `docs/reference/frame-rate.md` (entrada "A GPU profile that started in the middle of a frame"), `docs/env_switches.tsv`, `docs/agents/symptoms.md`, `dm/games/0400486024DEC000/README.md`.
+- **Hallazgos verificados (2026-11-28, análisis de `logs_f7/...104415.log` y `dmsh_vk.lib`):**
+  1. **`#88/#93` mal atribuido:** es un solo paso del perfilador (cierra en `vka_draw.c:3278` = `vka_disp_settle`) con **~100–130 dispatches** de muchos shaders. Censo (`dispatches up to frame 3600`): 147 dispatches/cuadro; `d8417253d976c110` 28,4/cuadro (1 wg, 271 instr), `e7798c202c2c1c44` 17/cuadro (1024 wg), `b9c1a507c34d6890` 7,9 (2 wg), **`50d3050cfa7cded5` 6,4/cuadro (2 wg, workgroup 64x1x1)**, casi todos desde `main+0x12412d0`. Barreras del juego fuera de pasadas: **41 compute→compute/cuadro** (+32 fusionadas). El costo por shader **no se conoce todavía**. `#150/#154` igual: 15–17 dispatches, los blur `66c38357`/`5473fbd8` (3 taps, 8x16, 1020 wg c/u, 51 instr) son solo 4 de ellos.
+  2. **`50d3050c` por dentro:** 61 llamadas al helper raw de **128 bits** (`%76`) que `cache_raw_loads` no toma y `replay_raw_loads` solo aplica a VS; 9 a la función de caché; NIR final: 80 `load_global_offset`, 913 `load_ssbo`, 1094 bloques. Cada acceso: chequeo de la entrada guardada → pista del chunk de 2 MiB → si falla, búsqueda de 13 pasos.
+  3. **`DM_VK_GPUPROF=1` medía de menos** (bug corregido en `91868ed`): armaba a mitad de cuadro. Mismo lugar: `=1` → 42 ms / 189 timestamps; `=120` → **52,6 ms / 292 timestamps**; "GPU busy" del pace = 54 ms en ambos. **El "GPU 41,33 ms" de F7 es una subestimación; la GPU real en la vista pesada es ~52–54 ms/cuadro.**
+  4. **Pantalla a 60 Hz:** el panel principal de la Thor soporta **120 Hz** (modo 2) pero corre a 60 por el voto del ajuste de usuario "frecuencia máxima = 60" (`dumpsys display`). Con FIFO a 60 Hz e intervalo 2, todo cuadro entre 33,4 y 50 ms se muestra a **20 fps**: cuando bajemos la GPU de 50 ms, la mejora quedará escondida en 20 fps salvo que el panel corra a 120 Hz (la app no puede pisar ese ajuste del usuario).
+- **Pruebas:** `t_android_gprof_arm` RED (2 fallos) → GREEN; host Android 45/49 (fallan los 4 de siempre: `av`, `texown`, `layerreq`, `quad_ind`); `test_docs` y `test_env_switches` OK.
+- **Próximo paso exacto:** con el usuario quieto en la vista pesada del Bosque Kokiri, correr por `android/tools/nxctl.sh` (solo `ctl.txt`): `DM_VK_GPUPROF=30` 12 s → `DM_VK_DISPATCH_LOG=1` 1 s → `DM_VK_DISPATCH_ORDER=1` 12 s (cada dispatch en su propio paso: costo por shader) → `ORDER=0` → `DM_VK_BIND_LOG` de los blur y `50d3050c` → restaurar `GPUPROF=120`. Con eso decidir entre: (a) helper raw de 128 bits en compute (lookups), (b) costo fijo por dispatch/barrera de los ~110 dispatches chiquitos, (c) los blur de `#150`. No usar `DM_VK_DISPATCH_SKIP_KEY` con la partida del usuario (riesgo de cierre).
