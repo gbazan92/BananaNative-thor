@@ -551,20 +551,24 @@ static void cal_log(unsigned slot, uint64_t f, uint32_t np, const uint64_t *t, u
 // The tick's real length (vka_tstick.h): each finished submission gives its last timestamp and the host time its completion was processed (g_cal_post). Once the
 // measure is in, a driver's period that is off it is replaced for every GPU time from then on (the busy times here, the segment timestamps a game reads, DM_VK_GPUPROF
 // through vka_ts_tick_ns). DM_VK_TS_TICK=0 keeps the driver's period
-static vktk g_tk; static int g_tk_done;
+// The measure goes on for the whole session (the shortest windows so far: vka_tstick.h), so the tick in use is chosen again whenever the measure moves it: the
+// windows of a nearly idle GPU (menus) read long, and those of play replace them
+static vktk g_tk; static double g_tk_use;   // g_tk_use: the tick last chosen from the measure (0: none yet)
 double vka_ts_tick_ns(void) { return g_ts_ok > 0 ? g_ts_ns : 0; }
 static void tick_sample(unsigned slot, uint64_t last_tick) {
     uint64_t post = atomic_load(&g_cal_post[slot]);
-    if (g_tk_done || !post) return;
+    if (!post) return;
     double m = vktk_add(&g_tk, last_tick, post);
     if (!(m > 0)) return;
-    g_tk_done = 1;
     double drv = V.props.limits.timestampPeriod, pick = vktk_pick(drv, m); int on = VKA_ENV("DM_VK_TS_TICK", 1) != 0;
-    if (pick == drv) { VLOG("GPU time: the timestamp tick measured against the host clock is %.2f ns, as the driver's %.2f ns", m, drv); return; }
-    VLOG("GPU time: the driver reports %.2f ns a timestamp tick, but against the host clock its counter advances one tick in %.2f ns (%d windows of %.0f s): its GPU times read %.0f %% %s; %s",
-         drv, m, (int)VKTK_N, VKTK_WINDOW_NS / 1e9, fabs(m / drv - 1) * 100 / (m > drv ? m / drv : 1), m > drv ? "low" : "high",
-         on ? "GPU times use the measured tick from here on (DM_VK_TS_TICK=0 keeps the driver's)" : "the driver's is kept (DM_VK_TS_TICK=0)");
-    if (on) { g_ts_ns = m; if (g_sqp) g_sq_ns = m; }
+    if (g_tk_use > 0 && fabs(pick / g_tk_use - 1) < 0.001) return;   // the same choice (the measure moved within a part in a thousand, or stays within the tolerance)
+    int first = !(g_tk_use > 0); g_tk_use = pick;
+    if (pick == drv) VLOG("GPU time: the timestamp tick measured against the host clock is %.2f ns, as the driver's %.2f ns%s", m, drv,
+                          first ? "" : on ? ": the driver's again from here on" : "");
+    else VLOG("GPU time: the driver reports %.2f ns a timestamp tick, but against the host clock its counter advances one tick in %.2f ns (the median of the %d shortest windows of %.0f s so far): its GPU times read %.0f %% %s; %s",
+              drv, m, (int)VKTK_N, VKTK_WINDOW_NS / 1e9, fabs(m / drv - 1) * 100 / (m > drv ? m / drv : 1), m > drv ? "low" : "high",
+              on ? "GPU times use the measured tick from here on (DM_VK_TS_TICK=0 keeps the driver's)" : "the driver's is kept (DM_VK_TS_TICK=0)");
+    if (on) { g_ts_ns = pick; if (g_sqp) g_sq_ns = pick; }
 }
 static void gpu_tag_begin(uint64_t f) {
     unsigned k = f % GRING;

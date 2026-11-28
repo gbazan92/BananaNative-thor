@@ -57,6 +57,24 @@ int main(void) {
       for (int i = 0; i < 30; i++) { host += 100000000; vktk_add(&j, 1000000000ull + (uint64_t)i * 1920000, host); }     // 3 s: one window
       for (int i = 0; i < 300; i++) { host += 100000000; double y = vktk_add(&j, 5000 + (uint64_t)i * 1920000, host); if (y > 0) x = y; }   // the counter restarted from 5000
       CHECK(x > 0 && fabs(x / real - 1) < 0.001, "after a counter reset: %.3f", x); }
+    // Menus first, then play (Ocarina of Time on an AYN Thor, Turnip Gen8 V39, 2026-11-28): the five windows of the title screen and the file menu, with the GPU busy
+    // 0.1-0.3 ms a frame, read 92.97 ns a tick (the counter advanced in 56 % of the host's time), and that measure, taken once, made every later GPU time 1.79x long.
+    // Here 20 s of menus whose windows read the counter at 56 % of the host's time, then 30 s of play with it running: the play's windows decide
+    { vktk k = {0}; double x = 0; uint64_t host = 1000000000000ull, gpu = 0;
+      for (int f = 0; f < 50 * 60; f++) {
+          uint64_t step = 16700000; host += step; gpu += f < 20 * 60 ? step * 56 / 100 : step;
+          double y = vktk_add(&k, (uint64_t)(gpu * 19.2e6 / 1e9) + 777, host + 200000); if (y > 0) x = y; }
+      CHECK(x > 0 && fabs(x / real - 1) < 0.001 && vktk_pick(52.08, x) == 52.08, "menus with the counter held, then play: %.3f ns", x); }
+    // the same menus alone: the measure reads long while nothing else came, as before
+    { vktk k = {0}; double x = 0; uint64_t host = 1000000000000ull, gpu = 0;
+      for (int f = 0; f < 20 * 60; f++) { host += 16700000; gpu += 16700000ull * 56 / 100; double y = vktk_add(&k, (uint64_t)(gpu * 19.2e6 / 1e9), host); if (y > 0) x = y; }
+      CHECK(x > 0 && x / real > 1.7, "menus alone: %.3f ns", x); }
+    // completions processed late at a window's start (a hitch: 60 ms, three times in 60 s) make those windows read short; the measure holds
+    { vktk k = {0}; double x = 0; uint64_t host = 1000000000000ull;
+      for (int f = 0; f < 60 * 60; f++) {
+          host += 16700000; uint64_t late = (f == 600 || f == 1800 || f == 3000) ? 60000000 : 200000;
+          double y = vktk_add(&k, (uint64_t)((host - 1000000000000ull) * 19.2e6 / 1e9), host + late); if (y > 0) x = y; }
+      CHECK(x > 0 && fabs(x / real - 1) < 0.002 && vktk_pick(52.08, x) == 52.08, "three late completions: %.3f ns", x); }
     if (!fails) printf("t_android_tstick: ok\n");
     return fails != 0;
 }
