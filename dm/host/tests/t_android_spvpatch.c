@@ -611,30 +611,6 @@ int main(void) {
             if (val) CHECK(validate(x, on, "pool reads"), "pool reads valid");
             free(x);
         }
-        CHECK(SPV_PFB_FRAG[1] >= 0x10300, "the fixture is SPIR-V 1.3 or later (subgroup operations are core there)");
-        x = vka_spv_pool_fb(SPV_PFB_FRAG, pn, 1, 0, 2, 0, VKA_PFB_EARLY, 1, &on, &sites, &early, err, sizeof err);
-        CHECK(x && count_op(x, on, 333) == 0 && count_op(x, on, 336) == 0, "pool reads: without VKA_PFB_SUBGROUP no subgroup operation");
-        free(x);
-        {   // VKA_PFB_SUBGROUP: an ID every active non-helper invocation of the subgroup shares is reported by one of them (Ocarina of Time's 1e4d2630d24846d0: 7
-            // bitmap loads a fragment, 2.6 ms of 55 in Kokiri Forest); helper invocations report nothing (their stores are dropped, so one elected would lose the report)
-            x = vka_spv_pool_fb(SPV_PFB_FRAG, pn, 1, 0, 2, 0, VKA_PFB_EARLY | VKA_PFB_SUBGROUP, 1, &on, &sites, &early, err, sizeof err);
-            CHECK(x, "pool reads, subgroup: not rewritten: %s", err);
-            if (x) {
-                CHECK(sites == 3 && early == 1, "pool reads, subgroup: the same sites and early tests (%d, %d)", sites, early);
-                CHECK(count_op(x, on, 333) == 3 && count_op(x, on, 336) == 3, "pool reads, subgroup: an elect and an all-equal a site (%d, %d)", count_op(x, on, 333), count_op(x, on, 336));
-                CHECK(count_op(x, on, 241) == 3, "pool reads, subgroup: still one atomic OR a site (%d)", count_op(x, on, 241));
-                int cap61 = 0, cap62 = 0, helper = 0;
-                for (size_t i = 5; i < on && (x[i] >> 16); i += x[i] >> 16) {
-                    uint32_t op = x[i] & 0xffff;
-                    if (op == 17) { cap61 += x[i + 1] == 61; cap62 += x[i + 1] == 62; }
-                    if (op == 71 && (x[i] >> 16) == 4 && x[i + 2] == 11 && x[i + 3] == 23) helper++;   // OpDecorate <id> BuiltIn HelperInvocation
-                }
-                CHECK(cap61 == 1 && cap62 == 1, "pool reads, subgroup: GroupNonUniform and GroupNonUniformVote declared once (%d, %d)", cap61, cap62);
-                CHECK(helper == 1, "pool reads, subgroup: one HelperInvocation input (%d)", helper);
-                if (val) CHECK(validate(x, on, "pool reads, subgroup"), "pool reads (subgroup) valid");
-                free(x);
-            }
-        }
         x = vka_spv_pool_fb(SPV_PFB_FRAG, pn, 1, 0, 2, 0, 0, 1, &on, &sites, &early, err, sizeof err);
         CHECK(x && early == 0 && count_op(x, on, 16) == count_op(SPV_PFB_FRAG, pn, 16), "pool reads: without VKA_PFB_EARLY no mode added");
         if (x && val) CHECK(validate(x, on, "pool reads, late"), "pool reads (late) valid");
@@ -774,11 +750,6 @@ int main(void) {
             uint32_t *x = vka_spv_pool_fb(w, nw, 1, 0, 2, 0, VKA_PFB_VTX_STORES | VKA_PFB_EARLY, 1, &on, &sites, &early, err, sizeof err);
             CHECK(x || !err[0], "%s: pool reads refused: %s", path, err);
             if (x) { nrw++; if (val) CHECK(validate(x, on, path), "%s pool reads valid", path); free(x); }
-            int sites2 = 0, early2 = 0;   // and with one report a subgroup for an ID its invocations share (VKA_PFB_SUBGROUP): the same sites and early tests
-            x = vka_spv_pool_fb(w, nw, 1, 0, 2, 0, VKA_PFB_VTX_STORES | VKA_PFB_EARLY | VKA_PFB_SUBGROUP, 1, &on, &sites2, &early2, err, sizeof err);
-            CHECK(x || !err[0], "%s: pool reads (subgroup) refused: %s", path, err);
-            if (x) { CHECK(sites2 == sites && early2 == early, "%s: subgroup sites %d / %d, early %d / %d", path, sites2, sites, early2, early);
-                     if (val) CHECK(validate(x, on, path), "%s pool reads (subgroup) valid", path); free(x); }
             free(w);
         }
         if (dir) closedir(dir);

@@ -2690,14 +2690,7 @@ static int pfb_avail(void) {
 }
 unsigned vka_tex_pfb_flags(void) {
     if (!pfb_avail()) return 0;
-    // One report a subgroup for an ID its invocations share (vka_spvpatch.c VKA_PFB_SUBGROUP; DM_VK_POOL_FB_SUBGROUP=0, restart, a report from each invocation as before):
-    // with basic and vote subgroup operations in every stage the rewrite may take (pixel and compute; vertex, tessellation and geometry with vertex-pipeline stores)
-    VkShaderStageFlags need = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT
-                            | (V.vstores ? VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT : 0);
-    int sg = (V.subgroup_stages & need) == need && (V.subgroup_ops & (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT)) == (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT);
-    static int logged; if (!logged) { logged = 1; VLOG("texture pool reads: %s", !sg ? "a report from each invocation (the device lacks basic or vote subgroup operations in a stage the rewrite takes)"
-        : VKA_ENV("DM_VK_POOL_FB_SUBGROUP", 1) ? "one report a subgroup for an ID its invocations share (DM_VK_POOL_FB_SUBGROUP=0 a report from each)" : "a report from each invocation (DM_VK_POOL_FB_SUBGROUP=0)"); }
-    return (V.vstores ? VKA_PFB_VTX_STORES : 0u) | (VKA_ENV("DM_VK_POOL_FB_EARLY", 1) ? VKA_PFB_EARLY : 0u) | (sg && VKA_ENV("DM_VK_POOL_FB_SUBGROUP", 1) ? VKA_PFB_SUBGROUP : 0u);
+    return (V.vstores ? VKA_PFB_VTX_STORES : 0u) | (VKA_ENV("DM_VK_POOL_FB_EARLY", 1) ? VKA_PFB_EARLY : 0u);
 }
 void vka_tex_pfb_draw(void) { if (atomic_load_explicit(&g_pfb, memory_order_relaxed) > 0) atomic_store_explicit(&g_pfb_any, 1, memory_order_relaxed); }
 void vka_tex_pfb_commit(VkCommandBuffer cb, uint64_t fence) {

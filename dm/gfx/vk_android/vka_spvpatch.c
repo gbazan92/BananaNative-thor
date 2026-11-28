@@ -1151,15 +1151,9 @@ out:
 // the replay rewrites them at pipeline time, so no library changes. A pixel shader with a store loses its early depth test (its stores must not happen for fragments the
 // test would kill): VKA_PFB_EARLY adds EarlyFragmentTests where that gives the same result, which the module decides here (no discard, demote or terminate, no depth, sample
 // mask or stencil export, no other memory write; or one discard, the alpha test's under the alpha_spec constant, which the pipeline turns off) except for alpha to coverage
-// and the alpha test, which the pipeline decides (vka_tex.c vka_tex_pfb_module gives a pipeline that needs late tests the module without the mode).
-// VKA_PFB_SUBGROUP (the device has basic and vote subgroup operations in every stage the rewrite takes; SPIR-V 1.3 on): an ID that every active invocation of the
-// subgroup shares (all equal) is tested and reported by one of them (elect), any other by each as before, so the bitmap ends the same. A pixel shader's helper
-// invocations report nothing (their stores are dropped: an elected helper would lose the report). Ocarina of Time's 1e4d2630d24846d0 made 7 bitmap loads a fragment
-// with the IDs of its draw's material: 2.6 ms of 55 a frame in Kokiri Forest (DM_VK_POOL_FB=0 against 1, the same view, the same fragment count)
+// and the alpha test, which the pipeline decides (vka_tex.c vka_tex_pfb_module gives a pipeline that needs late tests the module without the mode)
 enum { PF_BitwiseAnd = 199, PF_ShiftRightLogical = 194, PF_ShiftLeftLogical = 196, PF_AtomicOr = 241, PF_Demote = 5380, PF_EarlyFragmentTests = 9, PF_DepthReplacing = 12,
-       PF_BISampleMask = 20, PF_BIFragDepth = 22, PF_BIStencilRef = 5014, PF_Fragment = 4, PF_GLCompute = 5,
-       PF_Capability = 17, PF_LogicalOr = 166, PF_LogicalNot = 168, PF_GNUElect = 333, PF_GNUAllEqual = 336, PF_CapGNU = 61, PF_CapGNUVote = 62, PF_BIHelper = 23,
-       PF_DecVolatile = 21, PF_ScopeSubgroup = 3 };
+       PF_BISampleMask = 20, PF_BIFragDepth = 22, PF_BIStencilRef = 5014, PF_Fragment = 4, PF_GLCompute = 5 };
 // Word k of an instruction of opcode op (length len) is a literal, not an id, in the instructions a function body has that carry literals among ids (others: none)
 static int pf_lit(uint32_t op, uint32_t k) {
     switch (op) {
@@ -1187,14 +1181,13 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     uint8_t *pool = calloc(bound, 1);
     if (!psc || !rt || !dset || !dbind || !ity || !bi || !vsc || !pool) FAIL("out of memory");
     memset(dset, 0xff, bound * 4); memset(dbind, 0xff, bound * 4);
-    uint32_t t_u32 = 0, t_bool = 0, p_uni_u32 = 0, p_in_bool = 0, model = UINT32_MAX; int cap_gnu = 0, cap_vote = 0;
+    uint32_t t_u32 = 0, t_bool = 0, p_uni_u32 = 0, model = UINT32_MAX;
     const uint32_t scb = w[1] >= 0x10300 ? SCStorageBuffer : SCUniform, blk = w[1] >= 0x10300 ? 2u : DecBufferBlock;   // (1.3 on: StorageBuffer and Block; before: Uniform and BufferBlock)
     int vtx = 0, kill = 0, mem_writes = 0, has_early = 0, depth_mode = 0, nsites = 0, aspec = 0;
     size_t first_fn = nw, first_annot = nw, last_ep = nw;
     for (size_t i = 5; i < nw;) {   // what the rewrite needs: types, the pool's variables, the sites, and whether a pixel shader's tests can run early
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
-        if (op == PF_Capability && len >= 2) { cap_gnu |= w[i + 1] == PF_CapGNU; cap_vote |= w[i + 1] == PF_CapGNUVote; }
         if (op == OpEntryPoint && len >= 3) { last_ep = i; if (model == UINT32_MAX) model = w[i + 1]; else if (model != w[i + 1]) FAIL("entry points of two execution models"); if (w[i + 1] >= 1 && w[i + 1] <= 3) vtx = 1; if (w[i + 1] == 0) vtx = 1; }
         else if (op == OpExecutionMode && len >= 3) { if (w[i + 2] == PF_EarlyFragmentTests) has_early = 1; if (w[i + 2] == PF_DepthReplacing || (w[i + 2] >= 14 && w[i + 2] <= 16)) depth_mode = 1; }
         else if (op == OpDecorate && len >= 4 && w[i + 1] < bound) {
@@ -1208,7 +1201,6 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
         else if ((op == OpTypePointer || op == OpTypeForwardPointer) && len >= 3 && w[i + 1] < bound) {
             psc[w[i + 1]] = w[i + 2] + 1;
             if (op == OpTypePointer && len >= 4 && w[i + 2] == scb && w[i + 3] && w[i + 3] == t_u32 && !p_uni_u32) p_uni_u32 = w[i + 1];
-            if (op == OpTypePointer && len >= 4 && w[i + 2] == SCInput && w[i + 3] && w[i + 3] == t_bool && !p_in_bool) p_in_bool = w[i + 1];
         }
         else if (op == OpVariable && len >= 4 && w[i + 2] < bound) { rt[w[i + 2]] = w[i + 1]; vsc[w[i + 2]] = w[i + 3] + 1; if (dset[w[i + 2]] == set && dbind[w[i + 2]] == tex_binding) pool[w[i + 2]] = 1; }
         else if ((op == OpConstant || op == OpSpecConstant || op == OpConstantNull || op == OpUndef) && len >= 3 && w[i + 2] < bound) rt[w[i + 2]] = w[i + 1];
@@ -1246,22 +1238,12 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
     uint32_t mk_u32 = t_u32 ? 0 : nb++, mk_bool = t_bool ? 0 : nb++; if (!t_u32) t_u32 = mk_u32; if (!t_bool) t_bool = mk_bool;
     uint32_t mk_pu = p_uni_u32 && !mk_u32 ? 0 : nb++; if (mk_pu) p_uni_u32 = mk_pu;
     uint32_t rta = nb++, st = nb++, pst = nb++, fbv = nb++, c0 = nb++, c1 = nb++, c5 = nb++, c31 = nb++, cmask = nb++;
-    // VKA_PFB_SUBGROUP: the subgroup scope's constant; a pixel shader's HelperInvocation input (the module's own when it has one) and its pointer type
-    int sg = (flags & VKA_PFB_SUBGROUP) && w[1] >= 0x10300, sg_helper = sg && model == PF_Fragment;
-    uint32_t c3 = sg ? nb++ : 0, hv = 0, mk_hv = 0, mk_pib = 0;
-    if (sg_helper) {
-        for (uint32_t id = 1; id < bound && !hv; id++) if (bi[id] - 1 == PF_BIHelper && vsc[id] == SCInput + 1) hv = id;
-        if (!hv) { if (!p_in_bool || mk_bool) mk_pib = nb++; if (mk_pib) p_in_bool = mk_pib; hv = mk_hv = nb++; }
-    }
     if (!put_n(o, w, 5)) FAIL("out of memory");
-    if (sg && !cap_gnu) { uint32_t x[] = {2u << 16 | PF_Capability, PF_CapGNU}; if (!put_n(o, x, 2)) FAIL("out of memory"); }
-    if (sg && !cap_vote) { uint32_t x[] = {2u << 16 | PF_Capability, PF_CapGNUVote}; if (!put_n(o, x, 2)) FAIL("out of memory"); }
     uint32_t cur = 0, cur_orig = 0, done[16]; int ndone = 0, in_fn = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
-        if (op == OpEntryPoint && (w[1] >= 0x10400 || mk_hv)) {   // SPIR-V 1.4 on: every global variable the entry point uses is in its interface; an Input one always
-            uint32_t add = (w[1] >= 0x10400) + (mk_hv != 0);
-            if (!put(o, (len + add) << 16 | OpEntryPoint) || !put_n(o, in + 1, len - 1) || (w[1] >= 0x10400 && !put(o, fbv)) || (mk_hv && !put(o, mk_hv))) FAIL("out of memory");
+        if (op == OpEntryPoint && w[1] >= 0x10400) {   // SPIR-V 1.4 on: every global variable the entry point uses is in its interface
+            if (!put(o, (len + 1) << 16 | OpEntryPoint) || !put_n(o, in + 1, len - 1) || !put(o, fbv)) FAIL("out of memory");
             if (i == last_ep && add_early) { uint32_t x[] = {3u << 16 | OpExecutionMode, in[2], PF_EarlyFragmentTests}; if (!put_n(o, x, 3)) FAIL("out of memory"); }
             i += len; continue;
         }
@@ -1269,8 +1251,6 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
             uint32_t x[] = {4u << 16 | OpDecorate, rta, DecArrayStride, 4, 3u << 16 | OpDecorate, st, blk, 5u << 16 | OpMemberDecorate, st, 0, DecOffset, 0,
                             4u << 16 | OpDecorate, fbv, DecDescriptorSet, fb_set, 4u << 16 | OpDecorate, fbv, DecBinding, fb_binding};
             if (!put_n(o, x, sizeof x / 4)) FAIL("out of memory");
-            if (mk_hv) { uint32_t h[] = {4u << 16 | OpDecorate, mk_hv, DecBuiltIn, PF_BIHelper}; if (!put_n(o, h, 4)) FAIL("out of memory"); }
-            if (mk_hv && w[1] >= 0x10600) { uint32_t h[] = {3u << 16 | OpDecorate, mk_hv, PF_DecVolatile}; if (!put_n(o, h, 3)) FAIL("out of memory"); }   // (1.6: HelperInvocation is Volatile)
         }
         if (i == first_fn) {
             if (mk_u32) { uint32_t x[] = {4u << 16 | OpTypeInt, mk_u32, 32, 0}; if (!put_n(o, x, 4)) FAIL("out of memory"); }
@@ -1280,9 +1260,6 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
                             4u << 16 | OpVariable, pst, fbv, scb, 4u << 16 | OpConstant, t_u32, c0, 0, 4u << 16 | OpConstant, t_u32, c1, 1,
                             4u << 16 | OpConstant, t_u32, c5, 5, 4u << 16 | OpConstant, t_u32, c31, 31, 4u << 16 | OpConstant, t_u32, cmask, 0xFFFFFu};
             if (!put_n(o, x, sizeof x / 4)) FAIL("out of memory");
-            if (c3) { uint32_t y[] = {4u << 16 | OpConstant, t_u32, c3, PF_ScopeSubgroup}; if (!put_n(o, y, 4)) FAIL("out of memory"); }
-            if (mk_pib) { uint32_t y[] = {4u << 16 | OpTypePointer, mk_pib, SCInput, t_bool}; if (!put_n(o, y, 4)) FAIL("out of memory"); }
-            if (mk_hv) { uint32_t y[] = {4u << 16 | OpVariable, p_in_bool, mk_hv, SCInput}; if (!put_n(o, y, 4)) FAIL("out of memory"); }
         }
         if (op == OpFunction) in_fn = 1;
         else if (op == OpFunctionEnd) in_fn = 0;
@@ -1313,30 +1290,12 @@ static int pf_pass(const uint32_t *w, size_t nw, uint32_t set, uint32_t tex_bind
                 if (!put_n(o, y, sizeof y / 4)) FAIL("out of memory");
                 if (header) { uint32_t r = nb++, z[] = {7u << 16 | PF_AtomicOr, t_u32, r, p, c1, c0, bit}; if (!put_n(o, z, 7)) FAIL("out of memory"); }   // (scope Device, semantics None)
                 else {
-                    // VKA_PFB_SUBGROUP: under "not a helper" (a pixel shader) and "this ID differs within the subgroup, or this invocation is the elected one"
-                    uint32_t l0 = 0, l1 = 0;
-                    if (sg) {
-                        if (sg_helper) {
-                            uint32_t hl = nb++, nh = nb++, b1 = nb++; l0 = nb++;
-                            uint32_t y[] = {4u << 16 | OpLoad, t_bool, hl, hv, 4u << 16 | PF_LogicalNot, t_bool, nh, hl,
-                                            3u << 16 | OpSelectionMerge, l0, 0, 4u << 16 | OpBranchConditional, nh, b1, l0, 2u << 16 | OpLabel, b1};
-                            if (!put_n(o, y, sizeof y / 4)) FAIL("out of memory");
-                        }
-                        uint32_t ae = nb++, el = nb++, na = nb++, rp = nb++, b2 = nb++; l1 = nb++;
-                        uint32_t y[] = {5u << 16 | PF_GNUAllEqual, t_bool, ae, c3, m, 4u << 16 | PF_GNUElect, t_bool, el, c3, 4u << 16 | PF_LogicalNot, t_bool, na, ae,
-                                        5u << 16 | PF_LogicalOr, t_bool, rp, na, el, 3u << 16 | OpSelectionMerge, l1, 0, 4u << 16 | OpBranchConditional, rp, b2, l1,
-                                        2u << 16 | OpLabel, b2};
-                        if (!put_n(o, y, sizeof y / 4)) FAIL("out of memory");
-                    }
                     uint32_t old = nb++, has = nb++, clr = nb++, a = nb++, l = nb++, r = nb++;
                     uint32_t z[] = {4u << 16 | OpLoad, t_u32, old, p, 5u << 16 | PF_BitwiseAnd, t_u32, has, old, bit, 5u << 16 | OpIEqual, t_bool, clr, has, c0,
                                     3u << 16 | OpSelectionMerge, l, 0, 4u << 16 | OpBranchConditional, clr, a, l, 2u << 16 | OpLabel, a,
                                     7u << 16 | PF_AtomicOr, t_u32, r, p, c1, c0, bit, 2u << 16 | OpBranch, l, 2u << 16 | OpLabel, l};
                     if (!put_n(o, z, sizeof z / 4)) FAIL("out of memory");
-                    uint32_t end = l;
-                    if (l1) { uint32_t y[] = {2u << 16 | OpBranch, l1, 2u << 16 | OpLabel, l1}; if (!put_n(o, y, 4)) FAIL("out of memory"); end = l1; }
-                    if (l0) { uint32_t y[] = {2u << 16 | OpBranch, l0, 2u << 16 | OpLabel, l0}; if (!put_n(o, y, 4)) FAIL("out of memory"); end = l0; }
-                    cur = end; if (rec && cur_orig < bound) rec[cur_orig] = end;
+                    cur = l; if (rec && cur_orig < bound) rec[cur_orig] = l;
                 }
             }
         }

@@ -727,7 +727,6 @@ DM_VK_POOL_EAGER	developer	Graphics			text			both
 DM_VK_POOL_FB	developer	Memory			text			both							
 DM_VK_POOL_FB_EARLY	developer	Diagnostics			text			both							
 DM_VK_POOL_FB_PERIOD	developer	Memory			text			both							
-DM_VK_POOL_FB_SUBGROUP	developer	Performance			text		on	both							
 DM_VK_POOL_SLOT_BIND	developer	Diagnostics			text			both							
 DM_VK_PREFAULT	developer	Diagnostics			text			both							
 DM_VK_PREPARE	developer	Graphics			text		1: the game waits at its start until the pipelines of earlier runs are made	both							

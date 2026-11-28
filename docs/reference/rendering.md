@@ -332,14 +332,6 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
   - **Checks:** `pfbprobe` with the set-2 layout is to show 20/20 on both drivers, and the phone round is pending (open).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), Adreno 840, Qualcomm's driver 0x8034a02c: Link's house walls stayed black there with texture pool reads on (Turnip V39 unaffected).
 
-### The texture pool reads' report cost a load a fragment (Android)
-
-- **Symptom:** (Android, Turnip) GPU time spent in pixel shaders that read the texture pool, with no more fragments shaded: Ocarina of Time in Kokiri Forest (about 4,550 draws, 8.5 million fragment invocations a frame either way) on an Adreno 740 with Turnip Gen8 V39, GPU 55.0 ms a frame with `DM_VK_POOL_FB=1` and 52.4 ms with it off (passes 36.2 -> 33.4 ms), the same view.
-- **Cause:** the report (`vka_spvpatch.c` `vka_spv_pool_fb`) loads the bitmap word of each pool read's ID, in every invocation, and sets the bit with an atomic OR when it is clear. Pixel shader `1e4d2630d24846d0`, drawn 541 times a frame, has 7 such reads, so 7 bitmap loads a fragment; the IDs come from its draw's material and are the same in every invocation of a subgroup, so 127 of each 128 loads gave nothing new, on a GPU whose L2 (`UCHE_BUSY`) was busy 100 % of the time.
-- **Fix:** general (`VKA_PFB_SUBGROUP`, given by `vka_tex.c` `vka_tex_pfb_flags` when the device has basic and vote subgroup operations in every stage the rewrite takes): an ID that every active invocation of the subgroup shares (`OpGroupNonUniformAllEqual`) is tested and reported by the elected one (`OpGroupNonUniformElect`), any other ID by each invocation as before, so the bitmap ends the same. In a pixel shader helper invocations report nothing: their stores are dropped, so an elected helper would lose the report. A read in a loop header keeps its atomic OR without the test. `DM_VK_POOL_FB_SUBGROUP=0` reports from each invocation as before.
-- **Check:** `dm/host/tests/t_android_spvpatch.c`: with the flag, an elect and an all-equal a site, the same atomic ORs, the capabilities and one HelperInvocation input, valid SPIR-V; without it none; `DM_VK_PFB_SPV_DIR` runs both forms over a folder of real modules (17 of 51 of Ocarina of Time's heaviest Kokiri Forest shaders read the pool: all valid, the same sites and early tests).
-- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) on an AYN Thor (Adreno 740, Turnip Gen8 V39).
-
 ### Textures read only through the pool stay black while the CPU is ahead (Android, experimental switch)
 
 - **Symptom:** (Android) on a loading spike, textures read only through the texture pool show black for several frames before they appear.
