@@ -30,7 +30,7 @@ enum {
     OpAccessChain = 65, OpInBoundsAccessChain = 66, OpPtrAccessChain = 67, OpDecorate = 71, OpMemberDecorate = 72, OpCompositeConstruct = 80, OpCompositeExtract = 81,
     OpCopyObject = 83, OpImageWrite = 99, OpBitcast = 124, OpIAdd = 128, OpISub = 130, OpIMul = 132, OpUDiv = 134, OpUMod = 137, OpLogicalAnd = 167, OpSelect = 169,
     OpIEqual = 170, OpINotEqual = 171, OpULessThan = 176, OpULessThanEqual = 178, OpShiftRightLogical = 194, OpBitwiseAnd = 199, OpControlBarrier = 224, OpMemoryBarrier = 225,
-    OpAtomicStore = 228, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253,
+    OpAtomicStore = 228, OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253,
     OpReturnValue = 254, OpUnreachable = 255, OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332, OpGroupNonUniformShuffle = 345,
     OpTerminateInvocation = 4416, OpEmitMeshTasksEXT = 5294, OpSetMeshOutputsEXT = 5295, OpDemoteToHelperInvocation = 5380, OpDecorateString = 5632, OpMemberDecorateString = 5633,
 };
@@ -322,7 +322,7 @@ uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_n
     // colour pass of another mesh program). The position is not an output here, so that decoration goes, and the driver's compiler may fuse a multiply and an add into
     // one rounding in one program and not in the other (Turnip's: depending on how often the product is used). Every floating-point arithmetic result is NoContraction,
     // Maxwell's own rule (its FMUL and FADD round each; a fused form is the program's own FFMA, a GLSL Fma here)
-    {
+    if (!L.task) {
         uint8_t *had = calloc(m.bound, 1);
         if (!had) FAIL("out of memory");
         for (size_t i = 5; i < m.first_fn;) { uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; if (op == OpDecorate && len >= 3 && m.w[i + 1] < m.bound && m.w[i + 2] == DecNoContraction) had[m.w[i + 1]] = 1; i += len; }
@@ -510,37 +510,68 @@ uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_n
             own = op2(&f, OpIAdd, B.t_u32, flat, first);
             INS(&O, OpStore, pv_c, flat);
         } else {
-            // With a task: the task t whose first mesh workgroup is the last one not past this one (a branchless binary search of the offsets; a task without mesh
-            // workgroups shares the next one's offset and loses to it), and this one's index among t's; t's payload into the workgroup's own
+            // With a task: the task t whose first mesh workgroup is the last one not past this one (dynamic while(rem > 1) binary search skipped completely when !istask or nt <= 1),
+            // and this one's index among t's; t's payload into the workgroup's own. Workgroup-uniform branch avoids 18 global memory loads per thread on non-task / small-task draws.
             uint32_t flags = ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_FLAGS));
             uint32_t istask = op2(&f, OpINotEqual, B.t_bool, op2(&f, OpBitwiseAnd, B.t_u32, flags, cu(&B, VKA_MEMU_F_TASK)), c0);
+            uint32_t lbl_task = B.next++, lbl_loop = B.next++, lbl_body = B.next++, lbl_after = B.next++, lbl_notask = B.next++, lbl_merge = B.next++;
+            uint32_t t_phi = B.next++, rem_phi = B.next++, t_next = B.next++, rem_next = B.next++;
+            INS(&O, OpSelectionMerge, lbl_merge, 0);
+            INS(&O, OpBranchConditional, istask, lbl_task, lbl_notask);
+            INS(&O, OpLabel, lbl_task);
             uint32_t nt = ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_NTASK)), cb = ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_COUNTS));
-            nt = sel(&f, B.t_u32, istask, nt, c1);   // (no task: one, at an offset of 0 read at the arena's start: unused)
-            cb = sel(&f, B.t_u32, istask, cb, c0);
             uint32_t last = op2(&f, OpISub, B.t_u32, sel(&f, B.t_u32, op2(&f, OpULessThan, B.t_bool, nt, c1), c1, nt), c1);
-            uint32_t t = c0, rem = nt;
-            for (int s = 0; s < 17; s++) {
-                uint32_t half = op2(&f, OpShiftRightLogical, B.t_u32, rem, c1);
-                uint32_t mid = op2(&f, OpIAdd, B.t_u32, t, half);
-                mid = sel(&f, B.t_u32, op2(&f, OpULessThan, B.t_bool, mid, last), mid, last);
-                uint32_t o = ld(&f, B.t_u32, AREA(&f, op2(&f, OpIAdd, B.t_u32, cb, mid)));
-                t = sel(&f, B.t_u32, op2(&f, OpULessThanEqual, B.t_bool, o, flat), mid, t);
-                rem = op2(&f, OpISub, B.t_u32, rem, half);
-            }
-            uint32_t ot = ld(&f, B.t_u32, AREA(&f, op2(&f, OpIAdd, B.t_u32, cb, t)));
-            own = sel(&f, B.t_u32, istask, op2(&f, OpISub, B.t_u32, flat, ot), op2(&f, OpIAdd, B.t_u32, flat, first));
-            if (payload) {   // words past the task's own (or every word without a task) read 0
+            INS(&O, OpBranch, lbl_loop);
+            INS(&O, OpLabel, lbl_loop);
+            INS(&O, OpPhi, B.t_u32, t_phi, c0, lbl_task, t_next, lbl_body);
+            INS(&O, OpPhi, B.t_u32, rem_phi, nt, lbl_task, rem_next, lbl_body);
+            uint32_t more = op2(&f, OpULessThan, B.t_bool, c1, rem_phi);
+            INS(&O, OpLoopMerge, lbl_after, lbl_body, 0);
+            INS(&O, OpBranchConditional, more, lbl_body, lbl_after);
+            INS(&O, OpLabel, lbl_body);
+            uint32_t half = op2(&f, OpShiftRightLogical, B.t_u32, rem_phi, c1);
+            uint32_t mid = op2(&f, OpIAdd, B.t_u32, t_phi, half);
+            mid = sel(&f, B.t_u32, op2(&f, OpULessThan, B.t_bool, mid, last), mid, last);
+            uint32_t o = ld(&f, B.t_u32, AREA(&f, op2(&f, OpIAdd, B.t_u32, cb, mid)));
+            INS(&O, OpSelect, B.t_u32, t_next, op2(&f, OpULessThanEqual, B.t_bool, o, flat), mid, t_phi);
+            INS(&O, OpISub, B.t_u32, rem_next, rem_phi, half);
+            INS(&O, OpBranch, lbl_loop);
+            INS(&O, OpLabel, lbl_after);
+            uint32_t ot = ld(&f, B.t_u32, AREA(&f, op2(&f, OpIAdd, B.t_u32, cb, t_phi)));
+            uint32_t own_t = op2(&f, OpISub, B.t_u32, flat, ot);
+            INS(&O, OpBranch, lbl_merge);
+            INS(&O, OpLabel, lbl_notask);
+            uint32_t own_nt = op2(&f, OpIAdd, B.t_u32, flat, first);
+            INS(&O, OpBranch, lbl_merge);
+            INS(&O, OpLabel, lbl_merge);
+            uint32_t t = B.next++; INS(&O, OpPhi, B.t_u32, t, t_phi, lbl_after, c0, lbl_notask);
+            own = B.next++; INS(&O, OpPhi, B.t_u32, own, own_t, lbl_after, own_nt, lbl_notask);
+            if (payload) {   // words past the task's own (or every word without a task) read 0, without touching global memory when !istask
+                uint32_t lid = ld(&f, B.t_u32, lidvar);
+                uint32_t lbl_pt = B.next++, lbl_pn = B.next++, lbl_pm = B.next++;
+                INS(&O, OpSelectionMerge, lbl_pm, 0);
+                INS(&O, OpBranchConditional, istask, lbl_pt, lbl_pn);
+                INS(&O, OpLabel, lbl_pt);
                 uint32_t wt = ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_WT)), pl = ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_PAYLOAD));
                 uint32_t src0 = op2(&f, OpIAdd, B.t_u32, pl, op2(&f, OpIMul, B.t_u32, t, wt));
-                uint32_t lid = ld(&f, B.t_u32, lidvar);
                 for (uint32_t k = 0; k * L.threads < L.payload_words; k++) {
                     uint32_t i = k ? op2(&f, OpIAdd, B.t_u32, lid, cu(&B, k * L.threads)) : lid, mg2 = 0;
                     if ((k + 1) * L.threads > L.payload_words) mg2 = fn_if(&f, op2(&f, OpULessThan, B.t_bool, i, cu(&B, L.payload_words)));
-                    uint32_t use = op2(&f, OpLogicalAnd, B.t_bool, istask, op2(&f, OpULessThan, B.t_bool, i, wt));
+                    uint32_t use = op2(&f, OpULessThan, B.t_bool, i, wt);
                     uint32_t v = ld(&f, B.t_u32, AREA(&f, sel(&f, B.t_u32, use, op2(&f, OpIAdd, B.t_u32, src0, i), c0)));
                     INS(&O, OpStore, chain1(&f, p_wg_u32, payload, i), sel(&f, B.t_u32, use, v, c0));
                     if (mg2) fn_endif(&f, mg2);
                 }
+                INS(&O, OpBranch, lbl_pm);
+                INS(&O, OpLabel, lbl_pn);
+                for (uint32_t k = 0; k * L.threads < L.payload_words; k++) {
+                    uint32_t i = k ? op2(&f, OpIAdd, B.t_u32, lid, cu(&B, k * L.threads)) : lid, mg2 = 0;
+                    if ((k + 1) * L.threads > L.payload_words) mg2 = fn_if(&f, op2(&f, OpULessThan, B.t_bool, i, cu(&B, L.payload_words)));
+                    INS(&O, OpStore, chain1(&f, p_wg_u32, payload, i), c0);
+                    if (mg2) fn_endif(&f, mg2);
+                }
+                INS(&O, OpBranch, lbl_pm);
+                INS(&O, OpLabel, lbl_pm);
                 INS(&O, OpControlBarrier, cwg, cwg, csem);
             }
             uint32_t vb = op2(&f, OpIAdd, B.t_u32, ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_VBASE)), op2(&f, OpIMul, B.t_u32, flat, ld(&f, B.t_u32, RECW(&f, rb, VKA_MEMU_R_VSTRIDE))));
