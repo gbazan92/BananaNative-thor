@@ -72,7 +72,9 @@ static vka_shader *cs_make(vka_shader *s, vka_memu_sh *d, int gl, uint64_t keep)
     int slds = 0; uint32_t add_b = 0;
     if (o && memu_shuffle_lds()) {
         char serr[256] = ""; size_t sn = 0;
-        uint32_t *sl = vka_memu_shuffle_lds(o, on, V.props.limits.maxComputeSharedMemorySize, &sn, &add_b, serr, sizeof serr);
+        uint32_t pin = (d->ce.flags & DMSH_VK_F_SUBGROUP) ? vka_shader_sg_pin(DMSH_VK_STAGE_CS) : 0;
+        uint32_t sg_min = pin ? pin : V.subgroup_min;
+        uint32_t *sl = vka_memu_shuffle_lds(o, on, V.props.limits.maxComputeSharedMemorySize, sg_min, &sn, &add_b, serr, sizeof serr);
         if (sl) {
             free(o); o = sl; on = sn; slds = 1;
             static _Atomic int ns;
