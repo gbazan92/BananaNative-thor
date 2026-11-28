@@ -174,14 +174,14 @@ static void fp_wrap_compiles(void) {
     if ((g_cdsl = vk.vkCreateDescriptorSetLayout)) vk.vkCreateDescriptorSetLayout = ps_cdsl;
     if ((g_cpl = vk.vkCreatePipelineLayout)) vk.vkCreatePipelineLayout = ps_cpl;
 }
-// Turnip's ir3 compiler options in the environment (vka_ir3opt.h: nopreamble, DM_VK_IR3_NOPREAMBLE=0 keeps the driver's preamble), before the process's first device:
+// Turnip's ir3 compiler options in the environment (vka_ir3opt.h: nopreamble with DM_VK_IR3_NOPREAMBLE=1, off by default), before the process's first device:
 // the readiness check's (vka_readiness.c, quiet) or this one's. Mesa reads IR3_SHADER_DEBUG once a process, when a device's compiler is made
 void vka_ir3_env(int driver_id, int quiet) {
     const char *cur = getenv("IR3_SHADER_DEBUG"), *sw = getenv("DM_VK_IR3_NOPREAMBLE"); char v[256];
     int set = vkir3_debug(driver_id, cur, sw, v, sizeof v);
     if (set) setenv("IR3_SHADER_DEBUG", v, 1);
     if (!quiet && driver_id == VKIR3_TURNIP)
-        VLOG("ir3: IR3_SHADER_DEBUG=%s%s (DM_VK_IR3_NOPREAMBLE=0 keeps the driver's shader preambles; read when the process's first device was made)",
+        VLOG("ir3: IR3_SHADER_DEBUG=%s%s (DM_VK_IR3_NOPREAMBLE=1 turns the driver's shader preambles off; read when the process's first device was made)",
              getenv("IR3_SHADER_DEBUG") ? getenv("IR3_SHADER_DEBUG") : "", set ? " set now" : "");
 }
 static int init_once(void) {
