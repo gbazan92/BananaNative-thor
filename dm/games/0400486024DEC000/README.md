@@ -209,6 +209,7 @@ For a run past the opening, copy the committed save folder to the new run's `DM_
 
 ## Found on this game
 
+- [A GPU profile that started in the middle of a frame (Android)](../../../docs/reference/frame-rate.md#a-gpu-profile-that-started-in-the-middle-of-a-frame-android): Kokiri Forest on the AYN Thor (Turnip Gen8 V39, 2026-11-28): `DM_VK_GPUPROF=1` timed 42 ms a frame against 52.6 ms at 120 (GPU busy 54 ms either way); the F7 measurements taken at 1 ("GPU 41.33 ms") are low by the frame's first parts.
 - [Extensions fetched by name and called unchecked](../../../docs/reference/nvn-objects.md#extensions-fetched-by-name-and-called-unchecked): the game looks up NVN2's four window acquire timeout functions at start; they are names the host now has (kept and read back), so the four `[RED] NVN address lookup of an unknown name` lines are gone.
 - [Late frames with an idle GPU stepped the hold up, and a hold the GPU does not explain was never probed](../../../docs/reference/frame-rate.md#late-frames-with-an-idle-gpu-stepped-the-hold-up-and-a-hold-the-gpu-does-not-explain-was-never-probed): upstream nxnative on a Mac and an iPhone (hold 3, about 18 fps, with 12.5 ms of GPU work); not measured on Android.
 - [A pause steps the hold up or is paid back at double speed](../../../docs/reference/frame-rate.md#a-pause-steps-the-hold-up-or-is-paid-back-at-double-speed): upstream nxnative on a Mac; on Android, the app leaving and coming back to the screen.

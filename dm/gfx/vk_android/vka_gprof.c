@@ -13,6 +13,7 @@
 // key pair and by pixel key). The profiled frame then costs far more than the others (thousands of passes); its relative split is what counts
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_gprof_arm.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -222,12 +223,14 @@ static void report(void) {
 // mtl_sub_begin, after the command buffer begins: arms the profile at a new frame, reports a finished one
 void vka_gp_sub_begin(VkCommandBuffer cb, uint64_t frame) {
     if (g_sub_frame_set) frame = g_sub_frame;
+    static uint64_t prev; static int have_prev;   // the game frame of the submission begun before this one: a profile starts only at a frame's first (vka_gprof_arm.h)
+    uint64_t was = prev; int had = have_prev; prev = frame; have_prev = 1;
     if (g_state == 2 && vka_done() >= g_fence) { report(); g_state = 0; }
     if (g_state == 1 && frame != g_frame) { g_state = 2; vka_gp_active = 0; g_cb = VK_NULL_HANDLE; }
     if (g_state == 2 && vka_done() >= g_fence) { report(); g_state = 0; }
     if (g_state == 0) {
         int every = VKA_ENV("DM_VK_GPUPROF", 0);
-        if (every <= 0 || frame == g_frame || (g_last_frame && frame < g_last_frame + (uint64_t)every) || !init()) return;
+        if (!vkgp_arm(every, frame, g_last_frame, was, had) || !init()) return;
         g_state = 1; g_frame = g_last_frame = frame; g_n = 0; vka_gp_active = 1; g_pass_new = 0; memset(&g_w, 0, sizeof g_w);
         g_split = VKA_ENV("DM_VK_GPUPROF_SPLIT", 0); if (g_split < 0) g_split = 0;
         g_reset(cb, g_qp, 0, NQ);

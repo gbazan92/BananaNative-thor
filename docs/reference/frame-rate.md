@@ -717,6 +717,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Open:** GPU times in logs from before the fix on such a driver are low by the factor (T30 on an Adreno 740: multiply by 1.57), and so are the notes written from them. Why T30 reports 33.11 ns was not looked at (the driver's).
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) on an AYN Thor (Adreno 740, Android 13).
 
+### A GPU profile that started in the middle of a frame (Android)
+
+- **Symptom:** with `DM_VK_GPUPROF=1` the `gpu prof:` totals are lower than with a larger n in the same view, with fewer timestamps, while the `pace` line's `GPU busy` does not change: Ocarina of Time in Kokiri Forest, 42 ms and 189 timestamps a profiled frame at 1 against 52.6 ms and 292 at 120, GPU busy p50 54 ms either way.
+- **Cause:** a profiled frame's report waits for its last fence (`vka_gprof.c` `vka_gp_sub_begin`), which is done while a later frame is being recorded (two frames in flight). With n = 1 the next profile armed at whichever submission came next, usually one in the middle of a frame, so that frame was timed without its first parts. With a larger n the spacing let the profile arm at a frame's first submission.
+- **Fix:** diagnostic (`dm/gfx/vk_android/vka_gprof_arm.h`): a profile arms only at a frame's first submission (the game frame differs from the previous submission's). With n = 1 about every other frame is profiled, each whole. Measurements taken with `DM_VK_GPUPROF=1` before the fix are low by the parts they missed.
+- **Check:** `dm/host/tests/t_android_gprof_arm.c`: off, the first submission, a submission in the middle of a frame (not armed), the next frame's first submission, the frame profiled last, and the spacing of n = 120.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) on an AYN Thor (Adreno 740, Turnip Gen8 V39).
+
 ### A desired present time chosen before the present's waits (Android)
 
 - **Symptom:** with display timing (`VK_GOOGLE_display_timing`) a frame meant to be held for its period went out late or untimed after a slow present: the desired time handed to `vkQueuePresentKHR` was already past.
