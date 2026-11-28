@@ -27,11 +27,13 @@ enum {
     OpEntryPoint = 15, OpExecutionMode = 16, OpCapability = 17, OpTypeVoid = 19, OpTypeBool = 20, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeMatrix = 24,
     OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32, OpTypeFunction = 33, OpConstantTrue = 41, OpConstantFalse = 42, OpConstant = 43,
     OpFunction = 54, OpFunctionParameter = 55, OpFunctionEnd = 56, OpFunctionCall = 57, OpVariable = 59, OpLoad = 61, OpStore = 62, OpCopyMemory = 63, OpCopyMemorySized = 64,
-    OpAccessChain = 65, OpInBoundsAccessChain = 66, OpPtrAccessChain = 67, OpDecorate = 71, OpMemberDecorate = 72, OpCompositeConstruct = 80, OpCompositeExtract = 81,
-    OpCopyObject = 83, OpImageWrite = 99, OpBitcast = 124, OpIAdd = 128, OpISub = 130, OpIMul = 132, OpUDiv = 134, OpUMod = 137, OpLogicalAnd = 167, OpSelect = 169,
-    OpIEqual = 170, OpINotEqual = 171, OpULessThan = 176, OpULessThanEqual = 178, OpShiftRightLogical = 194, OpBitwiseAnd = 199, OpControlBarrier = 224, OpMemoryBarrier = 225,
-    OpAtomicStore = 228, OpPhi = 245, OpLoopMerge = 246, OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253,
-    OpReturnValue = 254, OpUnreachable = 255, OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332, OpGroupNonUniformShuffle = 345,
+    OpAccessChain = 65, OpInBoundsAccessChain = 66, OpPtrAccessChain = 67, OpInBoundsPtrAccessChain = 68, OpDecorate = 71, OpMemberDecorate = 72,
+    OpVectorExtractDynamic = 77, OpVectorInsertDynamic = 78, OpVectorShuffle = 79, OpCompositeConstruct = 80, OpCompositeExtract = 81, OpCompositeInsert = 82,
+    OpCopyObject = 83, OpTranspose = 84, OpSampledImage = 86, OpImageWrite = 99, OpImage = 100, OpBitcast = 124, OpIAdd = 128, OpISub = 130, OpIMul = 132, OpUDiv = 134,
+    OpUMod = 137, OpLogicalAnd = 167, OpSelect = 169, OpIEqual = 170, OpINotEqual = 171, OpULessThan = 176, OpULessThanEqual = 178, OpShiftRightLogical = 194,
+    OpBitwiseAnd = 199, OpControlBarrier = 224, OpMemoryBarrier = 225, OpAtomicLoad = 227, OpAtomicStore = 228, OpAtomicXor = 240, OpPhi = 245, OpLoopMerge = 246,
+    OpSelectionMerge = 247, OpLabel = 248, OpBranch = 249, OpBranchConditional = 250, OpSwitch = 251, OpKill = 252, OpReturn = 253, OpReturnValue = 254, OpUnreachable = 255,
+    OpNoLine = 317, OpModuleProcessed = 330, OpExecutionModeId = 331, OpDecorateId = 332, OpGroupNonUniformShuffle = 345,
     OpTerminateInvocation = 4416, OpEmitMeshTasksEXT = 5294, OpSetMeshOutputsEXT = 5295, OpDemoteToHelperInvocation = 5380, OpDecorateString = 5632, OpMemberDecorateString = 5633,
 };
 enum { SCUniformConstant = 0, SCInput = 1, SCOutput = 3, SCWorkgroup = 4, SCPrivate = 6, SCFunction = 7, SCPushConstant = 9, SCStorageBuffer = 12, SCTaskPayload = 5402 };
@@ -302,6 +304,238 @@ static uint32_t label(fn_t *f) { uint32_t id = f->B->next++; INS(f->F, OpLabel, 
 static uint32_t fn_if(fn_t *f, uint32_t c) { uint32_t t = f->B->next++, mg = f->B->next++; INS(f->F, OpSelectionMerge, mg, 0); INS(f->F, OpBranchConditional, c, t, mg); INS(f->F, OpLabel, t); return mg; }
 static void fn_endif(fn_t *f, uint32_t mg) { INS(f->F, OpBranch, mg); INS(f->F, OpLabel, mg); }
 
+// ---------- Selective NoContraction for mesh position invariance ----------
+// Decorates only floating-point arithmetic ops feeding K_POS outputs (Position / PointSize), preserving bit-exact position invariance between depth prepass and
+// color pass while letting Turnip fuse fmul+fadd into mad.f32 on normals, UVs, skinning, and culling. Falls back to all fp_arith if an untracked op or escaping pointer
+// is reached along the K_POS backward slice.
+static void mark_pos_nocontraction(const mod_t *m, const outvar *ov, int nov, uint8_t *had, sb_t *A) {
+    uint32_t b = m->bound;
+    uint8_t *pos_ptr = calloc(b, 1), *need = calloc(b, 1), *var_need = calloc(b, 1), *unsafe_root = calloc(b, 1);
+    uint8_t *ret_need = calloc(b, 1), *param_need = calloc(b, 1), *is_ptr_phi = calloc(b, 1);
+    uint32_t *var_root = calloc(b, 4), *param_fn = calloc(b, 4), *param_idx = calloc(b, 4), *queue = malloc((size_t)b * 4);
+    size_t *def_off = calloc(b, sizeof *def_off);
+    typedef struct { uint32_t key, val; } edge_t;
+    edge_t *stores = NULL, *rets = NULL, *call_ptrs = NULL;
+    size_t nstores = 0, cap_st = 0, nrets = 0, cap_rt = 0, ncp = 0, cap_cp = 0;
+    struct { size_t off; uint32_t callee; } *calls = NULL;
+    size_t ncalls = 0, cap_cl = 0;
+    typedef struct { uint32_t fid, pstart, np; } fn_info;
+    fn_info *fns = NULL; size_t nfns = 0, cap_fn = 0;
+    uint32_t *fn_params = NULL; size_t nfp = 0, cap_fp = 0;
+    int oom = !pos_ptr || !need || !var_need || !unsafe_root || !ret_need || !param_need || !is_ptr_phi || !var_root || !param_fn || !param_idx || !queue || !def_off;
+
+    #define GROW(arr, cnt, cap) do { \
+        if ((cnt) == (cap)) { \
+            size_t nc_ = (cap) ? (cap) * 2 : 64; \
+            void *p_ = realloc((arr), nc_ * sizeof *(arr)); \
+            if (!p_) { oom = 1; goto out; } \
+            (arr) = p_; (cap) = nc_; \
+        } \
+    } while (0)
+
+    if (oom) goto out;
+    for (int i = 0; i < nov; i++) if (ov[i].kind == K_POS && ov[i].id < b) pos_ptr[ov[i].id] = 1;
+    for (size_t i = 5; i < m->first_fn;) {
+        uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16; const uint32_t *x = m->w + i;
+        if (op == OpVariable && len >= 4 && x[2] < b && (x[3] == SCPrivate || x[3] == SCWorkgroup)) var_root[x[2]] = x[2];
+        i += len;
+    }
+
+    uint32_t cur_fn = 0; size_t cur_fn_idx = 0;
+    for (size_t i = m->first_fn; i < m->n;) {
+        uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16; const uint32_t *x = m->w + i;
+        if (op == OpFunction && len >= 3 && x[2] < b) {
+            cur_fn = x[2];
+            GROW(fns, nfns, cap_fn);
+            cur_fn_idx = nfns++;
+            fns[cur_fn_idx] = (fn_info){cur_fn, (uint32_t)nfp, 0};
+        } else if (op == OpFunctionEnd) {
+            cur_fn = 0;
+        } else if (cur_fn) {
+            if (op == OpFunctionParameter && len >= 3 && x[2] < b) {
+                GROW(fn_params, nfp, cap_fp);
+                param_fn[x[2]] = cur_fn; param_idx[x[2]] = fns[cur_fn_idx].np++;
+                fn_params[nfp++] = x[2];
+                if (T_op(m, x[1]) == OpTypePointer) var_root[x[2]] = x[2];
+            } else if (op == OpVariable && len >= 4 && x[2] < b && x[3] == SCFunction) {
+                var_root[x[2]] = x[2];
+            }
+            if (!no_result(op) && len >= 3 && x[2] < b) { def_off[x[2]] = i; }
+            if (op == OpPhi && len >= 3 && x[2] < b && T_op(m, x[1]) == OpTypePointer) is_ptr_phi[x[2]] = 1;
+            if (op == OpReturnValue && len >= 2 && x[1] < b) {
+                GROW(rets, nrets, cap_rt); rets[nrets++] = (edge_t){cur_fn, x[1]};
+            } else if (op == OpFunctionCall && len >= 4 && x[3] < b) {
+                GROW(calls, ncalls, cap_cl); calls[ncalls++] = (typeof(calls[0])){i, x[3]};
+            }
+        }
+        i += len;
+    }
+
+    // Propagate pointer origins across access chains and OpCopyObject
+    for (int chg = 1, pass = 0; chg && pass < 16; pass++) {
+        chg = 0;
+        for (size_t i = m->first_fn; i < m->n;) {
+            uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16; const uint32_t *x = m->w + i;
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain || op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain || op == OpCopyObject)
+                && len >= 4 && x[2] < b && x[3] < b) {
+                if (pos_ptr[x[3]] && !pos_ptr[x[2]]) { pos_ptr[x[2]] = 1; chg = 1; }
+                if (var_root[x[3]] && var_root[x[2]] != var_root[x[3]]) { var_root[x[2]] = var_root[x[3]]; chg = 1; }
+            }
+            i += len;
+        }
+    }
+
+    int fallback = 0;
+    size_t qh = 0, qt = 0;
+    #define PUSH(v) do { uint32_t vv_ = (v); if (vv_ < b && !need[vv_]) { need[vv_] = 1; queue[qt++] = vv_; } } while (0)
+
+    for (size_t i = m->first_fn; i < m->n;) {
+        uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16; const uint32_t *x = m->w + i;
+        if (op == OpStore && len >= 3 && x[1] < b && x[2] < b) {
+            if (pos_ptr[x[1]]) PUSH(x[2]);
+            else if (var_root[x[1]]) { GROW(stores, nstores, cap_st); stores[nstores++] = (edge_t){var_root[x[1]], x[2]}; }
+        } else if ((op == OpCopyMemory || op == OpCopyMemorySized) && len >= 3) {
+            if ((x[1] < b && pos_ptr[x[1]]) || (x[2] < b && pos_ptr[x[2]])) fallback = 1;
+            if (x[1] < b && var_root[x[1]]) unsafe_root[var_root[x[1]]] = 1;
+            if (x[2] < b && var_root[x[2]]) unsafe_root[var_root[x[2]]] = 1;
+        } else if (op == OpAtomicStore && len >= 2 && x[1] < b && var_root[x[1]]) {
+            unsafe_root[var_root[x[1]]] = 1;
+        } else if (op >= OpAtomicLoad && op <= OpAtomicXor && len >= 4 && x[3] < b && var_root[x[3]]) {
+            unsafe_root[var_root[x[3]]] = 1;
+        }
+        i += len;
+    }
+
+    // Link call-site pointer arguments to callee formal pointer parameters
+    for (size_t c = 0; c < ncalls && !fallback; c++) {
+        const uint32_t *x = m->w + calls[c].off;
+        uint32_t len = x[0] >> 16, callee = calls[c].callee;
+        fn_info *fi = NULL;
+        for (size_t k = 0; k < nfns; k++) if (fns[k].fid == callee) { fi = &fns[k]; break; }
+        uint32_t narg = len >= 4 ? len - 4 : 0;
+        for (uint32_t a = 0; a < narg; a++) {
+            uint32_t arg = x[4 + a];
+            if (arg < b && pos_ptr[arg]) { fallback = 1; break; }
+            if (fi && a < fi->np) {
+                uint32_t pid = fn_params[fi->pstart + a];
+                if (var_root[pid]) {
+                    if (arg < b && var_root[arg]) { GROW(call_ptrs, ncp, cap_cp); call_ptrs[ncp++] = (edge_t){pid, var_root[arg]}; }
+                    else unsafe_root[pid] = 1;
+                }
+            }
+        }
+    }
+
+    // Seed variable root closure helper (propagates across OpFunctionCall pointer aliases)
+    uint32_t *vq = malloc((size_t)b * 4);
+    if (!vq) { oom = 1; goto out; }
+    while (qh < qt && !fallback) {
+        uint32_t id = queue[qh++];
+        size_t off = def_off[id];
+        if (!off) continue;
+        const uint32_t *x = m->w + off;
+        uint32_t op = x[0] & 0xffff, len = x[0] >> 16;
+        if (op == OpFunctionParameter) {
+            uint32_t fid = param_fn[id], pidx = param_idx[id];
+            if (!param_need[id]) {
+                param_need[id] = 1;
+                for (size_t c = 0; c < ncalls; c++) if (calls[c].callee == fid) {
+                    const uint32_t *cx = m->w + calls[c].off;
+                    if (4u + pidx < (cx[0] >> 16)) PUSH(cx[4u + pidx]);
+                }
+            }
+            continue;
+        }
+        if (op == OpFunctionCall) {
+            uint32_t callee = x[3];
+            if (callee < b && !ret_need[callee]) {
+                ret_need[callee] = 1;
+                for (size_t r = 0; r < nrets; r++) if (rets[r].key == callee) PUSH(rets[r].val);
+            }
+            continue;
+        }
+        if (op == OpLoad) {
+            if (len >= 4 && x[3] < b) {
+                uint32_t ptr_id = x[3], r0 = var_root[ptr_id];
+                if (is_ptr_phi[ptr_id]) { fallback = 1; break; }
+                if (r0) {
+                    if (!var_need[r0]) {
+                        size_t vh = 0, vt = 0; var_need[r0] = 1; vq[vt++] = r0;
+                        while (vh < vt) {
+                            uint32_t vr = vq[vh++];
+                            if (unsafe_root[vr]) { fallback = 1; break; }
+                            for (size_t s = 0; s < nstores; s++) if (stores[s].key == vr) PUSH(stores[s].val);
+                            for (size_t e = 0; e < ncp; e++) {
+                                if (call_ptrs[e].val == vr && !var_need[call_ptrs[e].key]) { var_need[call_ptrs[e].key] = 1; vq[vt++] = call_ptrs[e].key; }
+                                if (call_ptrs[e].key == vr && !var_need[call_ptrs[e].val]) { var_need[call_ptrs[e].val] = 1; vq[vt++] = call_ptrs[e].val; }
+                            }
+                        }
+                        if (fallback) break;
+                    }
+                    if (def_off[ptr_id]) PUSH(ptr_id);   // also check dynamic array indices on this access chain
+                } else {
+                    PUSH(ptr_id);
+                }
+            }
+            continue;
+        }
+        if (op == OpPhi) {
+            for (uint32_t k = 3; k + 1 < len; k += 2) PUSH(x[k]);
+            continue;
+        }
+        if (op == OpExtInst) {
+            for (uint32_t k = 5; k < len; k++) PUSH(x[k]);
+            continue;
+        }
+        if (op == OpCompositeExtract) { if (len >= 4) PUSH(x[3]); continue; }
+        if (op == OpCompositeInsert || op == OpVectorShuffle) { if (len >= 5) { PUSH(x[3]); PUSH(x[4]); } continue; }
+        if (op == OpAccessChain || op == OpInBoundsAccessChain || op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain) {
+            if (len >= 4 && x[3] < b && is_ptr_phi[x[3]]) { fallback = 1; break; }
+            for (uint32_t k = 3; k < len; k++) PUSH(x[k]);
+            continue;
+        }
+        if (op == OpCopyObject || op == OpBitcast || op == OpSelect || op == OpCompositeConstruct || op == OpVectorExtractDynamic || op == OpVectorInsertDynamic
+            || op == OpTranspose || (op >= 109 && op <= 207) || fp_arith(op)) {
+            for (uint32_t k = 3; k < len; k++) PUSH(x[k]);
+            continue;
+        }
+        if (op >= 333 && op <= 360) {   // Group / GroupNonUniform subgroup ops: x[3] is Scope
+            for (uint32_t k = 4; k < len; k++) PUSH(x[k]);
+            continue;
+        }
+        if (op == OpSampledImage || op == OpImage || (op >= 87 && op <= 98)) {
+            if (op == 88 && len == 7 && x[5] == 2) { PUSH(x[3]); PUSH(x[4]); PUSH(x[6]); continue; }
+            if (len > 5) { fallback = 1; break; }
+            for (uint32_t k = 3; k < len; k++) PUSH(x[k]);
+            continue;
+        }
+        fallback = 1;
+    }
+    free(vq);
+
+out:
+    if (oom || fallback) {
+        for (size_t i = m->first_fn; i < m->n;) {
+            uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16;
+            if (fp_arith(op) && len >= 3 && m->w[i + 2] < b && !had[m->w[i + 2]]) { had[m->w[i + 2]] = 1; INS(A, OpDecorate, m->w[i + 2], DecNoContraction); }
+            i += len;
+        }
+    } else {
+        for (size_t i = m->first_fn; i < m->n;) {
+            uint32_t op = m->w[i] & 0xffff, len = m->w[i] >> 16;
+            if (fp_arith(op) && len >= 3 && m->w[i + 2] < b && need[m->w[i + 2]] && !had[m->w[i + 2]]) {
+                had[m->w[i + 2]] = 1; INS(A, OpDecorate, m->w[i + 2], DecNoContraction);
+            }
+            i += len;
+        }
+    }
+    #undef PUSH
+    #undef GROW
+    free(pos_ptr); free(need); free(var_need); free(unsafe_root); free(ret_need); free(param_need); free(is_ptr_phi);
+    free(var_root); free(param_fn); free(param_idx); free(queue); free(def_off);
+    free(stores); free(rets); free(call_ptrs); free(calls); free(fns); free(fn_params);
+}
+
 // ---------- Task / mesh as compute ----------
 typedef struct { uint32_t var; uint32_t idx[6]; int n; } chain_t;
 uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_nw, char *err, size_t errn) {
@@ -317,20 +551,13 @@ uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, uint64_t keep, size_t *out_n
     ch = calloc(m.bound, sizeof *ch); oid = calloc(m.bound, 4); wgch = calloc(m.bound, 1);
     if (!ch || !oid || !wgch) FAIL("out of memory");
     for (int i = 0; i < nov; i++) oid[ov[i].id] = (uint32_t)i + 1;
-    // Position invariance (docs/reference/rendering.md "Mesh draws through compute: depth that differs between two programs"): the translator marks the mesh position
-    // Invariant, as Maxwell evaluates the same arithmetic the same way in every program, and Ocarina of Time's foliage relies on it (a depth-only prepass, then an EQUAL
-    // colour pass of another mesh program). The position is not an output here, so that decoration goes, and the driver's compiler may fuse a multiply and an add into
-    // one rounding in one program and not in the other (Turnip's: depending on how often the product is used). Every floating-point arithmetic result is NoContraction,
-    // Maxwell's own rule (its FMUL and FADD round each; a fused form is the program's own FFMA, a GLSL Fma here)
+    // Position invariance (docs/reference/rendering.md "Mesh draws through compute: depth that differs between two programs"): only FP arithmetic ops in the
+    // backward slice feeding K_POS (Position / PointSize) get NoContraction so normals, UVs, skinning, and culling can still fuse fmul+fadd into mad.f32.
     if (!L.task) {
         uint8_t *had = calloc(m.bound, 1);
         if (!had) FAIL("out of memory");
         for (size_t i = 5; i < m.first_fn;) { uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; if (op == OpDecorate && len >= 3 && m.w[i + 1] < m.bound && m.w[i + 2] == DecNoContraction) had[m.w[i + 1]] = 1; i += len; }
-        for (size_t i = m.first_fn; i < m.n;) {
-            uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16;
-            if (fp_arith(op) && len >= 3 && m.w[i + 2] < m.bound && !had[m.w[i + 2]]) { had[m.w[i + 2]] = 1; INS(&A, OpDecorate, m.w[i + 2], DecNoContraction); }
-            i += len;
-        }
+        mark_pos_nocontraction(&m, ov, nov, had, &A);
         free(had);
     }
     // New declarations: the arena and the records (storage buffers of words), the push constant, the dispatch's workgroup ID and counts, the private values
@@ -791,44 +1018,293 @@ static int workgroup_bytes(const mod_t *m, uint32_t *out) {
     *out = (uint32_t)sum;
     return 1;
 }
-static int shuf_ok(const mod_t *m, const uint32_t *x, uint32_t len) {
+static int shuf_ok(const mod_t *m, const uint32_t *x, uint32_t len, const uint32_t *rtype, uint32_t rcap) {
     if (len != 6) return 0;
     int sk = scalar_kind(m, x[1]);
     if (sk != 'u' && sk != 'i' && sk != 'f') return 0;
     if (x[3] >= m->bound || !m->isc[x[3]] || m->cval[x[3]] != 3u) return 0;   // ScopeSubgroup
-    int lsk = x[5] < m->bound ? scalar_kind(m, m->rtype[x[5]]) : 0;
+    uint32_t lt = x[5] < rcap ? rtype[x[5]] : 0;
+    int lsk = scalar_kind(m, lt);
     return lsk == 'u' || lsk == 'i';
 }
-uint32_t *vka_memu_shuffle_lds(const uint32_t *w, size_t nw, uint32_t shared_max, size_t *out_nw, uint32_t *added_bytes, char *err, size_t errn) {
+
+enum { SHUF_MAX_ROWS = 4, SHUF_MAX_PEND = 8, SHUF_MAX_DEF = 24, SHUF_MAX_DEF_W = 24 * 8 };
+typedef struct {
+    const mod_t *m; bld_t *B; sb_t *O; fn_t f;
+    uint32_t cap;
+    uint32_t *canon, *fvar_val, *fvar_gen, *rtype;
+    uint8_t *is_fvar, *is_pdep;
+    uint32_t gen, sgl_val, xs, p_wg_u32;
+    uint32_t sgid_var, sgid_ty, sgsz_var, sgsz_ty, sgl_var, sgl_ty;
+    uint32_t sg_base[SHUF_MAX_ROWS], row_base_c[SHUF_MAX_ROWS];
+    uint32_t c_scope_sg, c_sem_wg, nrows;
+    int single_sg, oom;
+    uint32_t rows[SHUF_MAX_ROWS], last_use[SHUF_MAX_ROWS], tick;
+    uint8_t dirty[SHUF_MAX_ROWS], pending[SHUF_MAX_ROWS], unbarriered[SHUF_MAX_ROWS];
+    struct { uint32_t res_ty, res_id, lane_u, row; } pend[SHUF_MAX_PEND];
+    int npend;
+    uint32_t def_w[SHUF_MAX_DEF_W], def_res[SHUF_MAX_DEF];
+    uint16_t def_off[SHUF_MAX_DEF], def_len[SHUF_MAX_DEF];
+    int ndef, ndef_w;
+} sctx_t;
+
+static int sctx_grow(sctx_t *C, uint32_t need) {
+    if (C->oom) return 0;
+    if (need <= C->cap) return 1;
+    uint32_t oc = C->cap, nc = oc ? oc : 256;
+    while (nc < need) { if (nc > UINT32_MAX / 2) { C->oom = 1; return 0; } nc *= 2; }
+    uint32_t *c1 = realloc(C->canon, nc * 4), *c2 = realloc(C->fvar_val, nc * 4), *c3 = realloc(C->fvar_gen, nc * 4), *c4 = realloc(C->rtype, nc * 4);
+    uint8_t *b1 = realloc(C->is_fvar, nc), *b2 = realloc(C->is_pdep, nc);
+    if (c1) C->canon = c1; if (c2) C->fvar_val = c2; if (c3) C->fvar_gen = c3; if (c4) C->rtype = c4;
+    if (b1) C->is_fvar = b1; if (b2) C->is_pdep = b2;
+    if (!c1 || !c2 || !c3 || !c4 || !b1 || !b2) { C->oom = 1; return 0; }
+    for (uint32_t k = oc; k < nc; k++) C->canon[k] = k;
+    memset(C->fvar_val + oc, 0, (size_t)(nc - oc) * 4);
+    memset(C->fvar_gen + oc, 0, (size_t)(nc - oc) * 4);
+    memset(C->rtype + oc, 0, (size_t)(nc - oc) * 4);
+    memset(C->is_fvar + oc, 0, nc - oc);
+    memset(C->is_pdep + oc, 0, nc - oc);
+    C->cap = nc;
+    return 1;
+}
+
+typedef struct { uint32_t old_id, new_id; } imap_ent;
+static uint32_t imap_get(const imap_ent *im, int n, uint32_t v) {
+    for (int k = 0; k < n; k++) if (im[k].old_id == v) return im[k].new_id;
+    return v;
+}
+static uint32_t sctx_row_addr(sctx_t *C, uint32_t row, uint32_t idx) {
+    if (C->single_sg) return row == 0 ? idx : op2(&C->f, OpIAdd, C->B->t_u32, C->row_base_c[row], idx);
+    if (!C->sg_base[0]) {
+        uint32_t idv = ld(&C->f, C->sgid_ty, C->sgid_var);
+        if (C->sgid_ty != C->B->t_u32) idv = op1(&C->f, OpBitcast, C->B->t_u32, idv);
+        uint32_t szv = ld(&C->f, C->sgsz_ty, C->sgsz_var);
+        if (C->sgsz_ty != C->B->t_u32) szv = op1(&C->f, OpBitcast, C->B->t_u32, szv);
+        C->sg_base[0] = op2(&C->f, OpIMul, C->B->t_u32, idv, szv);
+    }
+    if (row > 0 && !C->sg_base[row]) C->sg_base[row] = op2(&C->f, OpIAdd, C->B->t_u32, C->sg_base[0], C->row_base_c[row]);
+    return op2(&C->f, OpIAdd, C->B->t_u32, C->sg_base[row], idx);
+}
+
+static int sctx_uses_pdep(const sctx_t *C, const uint32_t *x, uint32_t len) {
+    if (!C->npend && !C->ndef) return 0;
+    uint32_t op = x[0] & 0xffff;
+    if (!no_result(op)) {
+        uint32_t k0 = (op == OpExtInst) ? 5u : (op == OpFunctionCall) ? 4u : 3u;
+        uint32_t k1 = (op == OpCompositeExtract) ? 4u : (op == OpCompositeInsert || op == OpVectorShuffle) ? 5u : len;
+        if (k1 > len) k1 = len;
+        for (uint32_t k = k0; k < k1; k++) if (x[k] < C->cap && C->is_pdep[x[k]]) return 1;
+        return 0;
+    }
+    uint32_t k1 = (op == OpStore) ? (len > 3 ? 3u : len) : len;
+    for (uint32_t k = 1; k < k1; k++) if (x[k] < C->cap && C->is_pdep[x[k]]) return 1;
+    return 0;
+}
+
+static void sctx_load_row(sctx_t *C, uint32_t row, uint32_t res_ty, uint32_t res_id, uint32_t lu) {
+    uint32_t ptr_r = chain1(&C->f, C->p_wg_u32, C->xs, sctx_row_addr(C, row, lu));
+    if (res_ty == C->B->t_u32) INS(C->O, OpLoad, C->B->t_u32, res_id, ptr_r);
+    else { uint32_t raw = ld(&C->f, C->B->t_u32, ptr_r); INS(C->O, OpBitcast, res_ty, res_id, raw); }
+    C->dirty[row] = 1; C->last_use[row] = ++C->tick;
+}
+
+static void sctx_flush_pend(sctx_t *C) {
+    if (!C->npend && !C->ndef) return;
+    INS(C->O, OpControlBarrier, C->c_scope_sg, C->c_scope_sg, C->c_sem_wg);
+    for (uint32_t r = 0; r < C->nrows; r++) { C->dirty[r] = 0; C->unbarriered[r] = 0; }
+    for (int k = 0; k < C->npend; k++) {
+        uint32_t row = C->pend[k].row, res_id = C->pend[k].res_id;
+        sctx_load_row(C, row, C->pend[k].res_ty, res_id, C->pend[k].lane_u);
+        C->pending[row] = 0;
+        if (res_id < C->cap) C->is_pdep[res_id] = 0;
+    }
+    for (int k = 0; k < C->ndef; k++) {
+        sb_raw(C->O, C->def_w + C->def_off[k], C->def_len[k]);
+        if (C->def_res[k] < C->cap) C->is_pdep[C->def_res[k]] = 0;
+    }
+    C->npend = 0; C->ndef = 0; C->ndef_w = 0;
+}
+
+static void sctx_reset_blk(sctx_t *C, int clear_base) {
+    memset(C->rows, 0, sizeof C->rows);
+    memset(C->dirty, 0, sizeof C->dirty);
+    memset(C->pending, 0, sizeof C->pending);
+    memset(C->unbarriered, 0, sizeof C->unbarriered);
+    if (clear_base) { memset(C->sg_base, 0, sizeof C->sg_base); C->sgl_val = 0; }
+}
+
+static int sctx_pick_row(sctx_t *C) {
+    for (int pass = 0; pass < 2; pass++) {
+        int best = -1;
+        for (uint32_t r = 0; r < C->nrows; r++) if (!C->pending[r] && !C->dirty[r]) {
+            if (!C->rows[r]) return (int)r;
+            if (best < 0 || C->last_use[r] < C->last_use[best]) best = (int)r;
+        }
+        if (best >= 0) return best;
+        if (!pass && C->npend > 0) sctx_flush_pend(C);
+    }
+    INS(C->O, OpControlBarrier, C->c_scope_sg, C->c_scope_sg, C->c_sem_wg);
+    for (uint32_t r = 0; r < C->nrows; r++) { C->dirty[r] = 0; C->unbarriered[r] = 0; }
+    int best = 0;
+    for (uint32_t r = 1; r < C->nrows; r++) if (C->last_use[r] < C->last_use[best]) best = (int)r;
+    return best;
+}
+
+static void sctx_emit(sctx_t *C, const uint32_t *x, uint32_t len, const uint8_t *exch) {
+    uint32_t op = x[0] & 0xffff;
+    if (op == OpLabel || op == OpFunctionEnd) {
+        sctx_flush_pend(C);
+        sctx_reset_blk(C, 1);
+        C->gen++;
+        sb_raw(C->O, x, len);
+        return;
+    }
+    if (op == OpSelectionMerge || op == OpLoopMerge || op == OpBranch || op == OpBranchConditional || op == OpSwitch
+        || op == OpReturn || op == OpReturnValue || op == OpUnreachable || op == OpKill || op == OpTerminateInvocation) {
+        sctx_flush_pend(C);
+        int any_d = 0; for (uint32_t r = 0; r < C->nrows; r++) any_d |= C->dirty[r];
+        if (any_d) INS(C->O, OpControlBarrier, C->c_scope_sg, C->c_scope_sg, C->c_sem_wg);
+        sctx_reset_blk(C, 0);
+        sb_raw(C->O, x, len);
+        return;
+    }
+    if (op == OpFunctionCall) {
+        C->gen++;
+        if (sctx_uses_pdep(C, x, len)) sctx_flush_pend(C);
+        if (len >= 4 && x[3] < C->m->bound && exch[x[3]]) {
+            sctx_flush_pend(C);
+            int any_d = 0; for (uint32_t r = 0; r < C->nrows; r++) any_d |= C->dirty[r];
+            if (any_d) INS(C->O, OpControlBarrier, C->c_scope_sg, C->c_scope_sg, C->c_sem_wg);
+            sctx_reset_blk(C, 0);
+        }
+        sb_raw(C->O, x, len);
+        return;
+    }
+    if (op == OpGroupNonUniformShuffle && shuf_ok(C->m, x, len, C->rtype, C->cap)) {
+        if (sctx_uses_pdep(C, x, len)) sctx_flush_pend(C);
+        uint32_t res_ty = x[1], res_id = x[2], val = x[4], lane = x[5];
+        if (!sctx_grow(C, res_id + 1)) return;
+        uint32_t lu = scalar_kind(C->m, lane < C->cap ? C->rtype[lane] : 0) == 'u' ? lane : op1(&C->f, OpBitcast, C->B->t_u32, lane);
+        uint32_t key = val < C->cap ? C->canon[val] : val;
+        int row = -1;
+        for (uint32_t r = 0; r < C->nrows; r++) if (C->rows[r] == key) { row = (int)r; break; }
+        if (row >= 0 && !C->unbarriered[row]) {
+            sctx_load_row(C, (uint32_t)row, res_ty, res_id, lu);
+            return;
+        }
+        if (C->npend >= SHUF_MAX_PEND) {
+            sctx_flush_pend(C);
+            if (row >= 0) { sctx_load_row(C, (uint32_t)row, res_ty, res_id, lu); return; }
+        }
+        if (row < 0) {
+            row = sctx_pick_row(C);
+            if (!C->sgl_val) {
+                C->sgl_val = ld(&C->f, C->sgl_ty, C->sgl_var);
+                if (C->sgl_ty != C->B->t_u32) C->sgl_val = op1(&C->f, OpBitcast, C->B->t_u32, C->sgl_val);
+            }
+            uint32_t vu = res_ty == C->B->t_u32 ? val : op1(&C->f, OpBitcast, C->B->t_u32, val);
+            INS(C->O, OpStore, chain1(&C->f, C->p_wg_u32, C->xs, sctx_row_addr(C, (uint32_t)row, C->sgl_val)), vu);
+            C->rows[row] = key; C->dirty[row] = 0; C->unbarriered[row] = 1;
+        }
+        C->pending[row] = 1; C->last_use[row] = ++C->tick;
+        C->pend[C->npend++] = (typeof(C->pend[0])){res_ty, res_id, lu, (uint32_t)row};
+        C->is_pdep[res_id] = 1;
+        return;
+    }
+
+    int pdep_in = sctx_uses_pdep(C, x, len);
+    int defer = 0;
+    if (pdep_in) {
+        if ((op == OpBitcast || op == OpCopyObject || op == OpSelect) && !no_result(op) && len >= 3 && len <= 8 && C->ndef < SHUF_MAX_DEF
+            && C->ndef_w + (int)len <= SHUF_MAX_DEF_W && sctx_grow(C, x[2] + 1)) {
+            defer = 1;
+        } else {
+            sctx_flush_pend(C);
+        }
+    }
+    if (op == OpVariable && len >= 4 && x[3] == SCFunction && sctx_grow(C, x[2] + 1) && scalar_kind(C->m, ptr_pointee(C->m, x[1], NULL))) C->is_fvar[x[2]] = 1;
+    else if (op == OpStore && len >= 3 && x[1] < C->cap && C->is_fvar[x[1]] && x[2] < C->cap) { C->fvar_val[x[1]] = C->canon[x[2]]; C->fvar_gen[x[1]] = C->gen; }
+    else if (op == OpLoad && len >= 4 && x[3] < C->cap && C->is_fvar[x[3]] && C->fvar_gen[x[3]] == C->gen && sctx_grow(C, x[2] + 1)) C->canon[x[2]] = C->fvar_val[x[3]];
+    else if ((op == OpBitcast || op == OpCopyObject) && len >= 4 && x[3] < C->cap && sctx_grow(C, x[2] + 1)) C->canon[x[2]] = C->canon[x[3]];
+
+    if (defer) {
+        C->def_off[C->ndef] = (uint16_t)C->ndef_w; C->def_len[C->ndef] = (uint16_t)len; C->def_res[C->ndef] = x[2];
+        memcpy(C->def_w + C->ndef_w, x, len * 4);
+        C->ndef_w += (int)len; C->ndef++;
+        C->is_pdep[x[2]] = 1;
+    } else {
+        sb_raw(C->O, x, len);
+    }
+}
+
+uint32_t *vka_memu_shuffle_lds(const uint32_t *w, size_t nw, uint32_t shared_max, uint32_t sg_min, size_t *out_nw, uint32_t *added_bytes, char *err, size_t errn) {
     mod_t m; bld_t B; memset(&B, 0, sizeof B); sb_t A = {0}, O = {0};
-    uint8_t *exch = NULL, *is_fvar = NULL;
-    uint32_t *canon = NULL, *fvar_val = NULL, *fvar_gen = NULL;
+    uint8_t *exch = NULL, *has_dec = NULL, *inlinable = NULL;
+    size_t *fn_start = NULL, *fn_end = NULL;
     struct { uint32_t caller, callee; } *edges = NULL; size_t nedges = 0, cap_edges = 0;
+    sctx_t C; memset(&C, 0, sizeof C);
     err[0] = 0; if (added_bytes) *added_bytes = 0;
     if (!mod_read(&m, w, nw, err, errn)) { mod_free(&m); return NULL; }
     if (m.model != EMGLCompute) goto nope;
     uint32_t lx = m.local[0] ? m.local[0] : 1u, ly = m.local[1] ? m.local[1] : 1u, lz = m.local[2] ? m.local[2] : 1u;
     uint64_t th64 = (uint64_t)lx * ly * lz;
     if (!th64 || th64 > 65536u) goto nope;
-    uint32_t words = (((uint32_t)th64 + 127u) / 128u) * 128u, add_b = 8u * words;
+    int single_sg = sg_min > 0 && th64 <= sg_min;
+    uint32_t words = single_sg ? (uint32_t)th64 : (((uint32_t)th64 + 127u) / 128u) * 128u;
     uint32_t used = 0;
-    if (!workgroup_bytes(&m, &used) || (uint64_t)used + add_b > shared_max) goto nope;
+    if (!workgroup_bytes(&m, &used)) goto nope;
+    uint32_t nrows = ((uint64_t)used + 16u * words <= shared_max) ? 4u : 2u;
+    uint32_t add_b = 4u * nrows * words;
+    if ((uint64_t)used + add_b > shared_max) goto nope;
 
-    // Pass 1: find eligible 32-bit subgroup shuffles and functions that execute one (directly or through a call)
-    exch = calloc(m.bound, 1); if (!exch) FAIL("out of memory");
+    // Pass 1: find eligible 32-bit subgroup shuffles, callers, and single-block leaf shuffle helpers eligible for inlining
+    exch = calloc(m.bound, 1); has_dec = calloc(m.bound, 1); inlinable = calloc(m.bound, 1);
+    fn_start = calloc(m.bound, sizeof *fn_start); fn_end = calloc(m.bound, sizeof *fn_end);
+    if (!exch || !has_dec || !inlinable || !fn_start || !fn_end) FAIL("out of memory");
+    for (size_t i = 5; i < m.first_fn;) {
+        uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
+        if ((op == OpDecorate || op == OpDecorateId || op == OpDecorateString) && len >= 2 && x[1] < m.bound) has_dec[x[1]] = 1;
+        i += len;
+    }
     uint32_t nshuf = 0, cur_fn = 0;
+    int h_bad = 0, h_lbl = 0, h_shuf = 0, h_parm = 0, h_ins = 0, h_ret_seen = 0;
     for (size_t i = m.first_fn; i < m.n;) {
         uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
-        if (op == OpFunction && len >= 3 && x[2] < m.bound) cur_fn = x[2];
-        else if (op == OpFunctionEnd) cur_fn = 0;
-        else if (op == OpGroupNonUniformShuffle && shuf_ok(&m, x, len)) { nshuf++; if (cur_fn) exch[cur_fn] = 1; }
-        else if (op == OpFunctionCall && len >= 4 && cur_fn && x[3] < m.bound) {
-            if (nedges == cap_edges) {
-                size_t nc = cap_edges ? cap_edges * 2 : 64;
-                void *p = realloc(edges, nc * sizeof *edges); if (!p) FAIL("out of memory");
-                edges = p; cap_edges = nc;
+        if (op == OpFunction && len >= 3 && x[2] < m.bound) {
+            cur_fn = x[2]; fn_start[cur_fn] = i + len;
+            h_bad = (cur_fn == m.entry); h_lbl = 0; h_shuf = 0; h_parm = 0; h_ins = 0; h_ret_seen = 0;
+        } else if (op == OpFunctionEnd) {
+            if (cur_fn) {
+                fn_end[cur_fn] = i;
+                if (!h_bad && h_shuf >= 1 && h_lbl == 1 && h_ret_seen && h_ins <= 128 && h_parm <= 16) inlinable[cur_fn] = 1;
             }
-            edges[nedges].caller = cur_fn; edges[nedges].callee = x[3]; nedges++;
+            cur_fn = 0;
+        } else if (cur_fn) {
+            h_ins++;
+            if (h_ret_seen || len > 16) h_bad = 1;
+            if (op == OpLabel) h_lbl++;
+            else if (op == OpFunctionParameter) { h_parm++; if (len >= 3 && x[2] < m.bound && has_dec[x[2]]) h_bad = 1; }
+            else {
+                if (!no_result(op) && len >= 3 && x[2] < m.bound && has_dec[x[2]]) h_bad = 1;
+                if (op == OpGroupNonUniformShuffle) {
+                    if (shuf_ok(&m, x, len, m.rtype, m.bound)) { nshuf++; h_shuf++; exch[cur_fn] = 1; }
+                    else h_bad = 1;
+                } else if (op == OpReturn || op == OpReturnValue) {
+                    h_ret_seen = 1;
+                } else if (op == OpVariable || op == OpControlBarrier || op == OpMemoryBarrier || op == OpPhi
+                           || op == OpSelectionMerge || op == OpLoopMerge || op == OpBranch || op == OpBranchConditional
+                           || op == OpSwitch || op == OpKill || op == OpUnreachable || op == OpTerminateInvocation) {
+                    h_bad = 1;
+                } else if (op == OpFunctionCall && len >= 4 && x[3] < m.bound) {
+                    h_bad = 1;
+                    if (nedges == cap_edges) {
+                        size_t nc = cap_edges ? cap_edges * 2 : 64;
+                        void *p = realloc(edges, nc * sizeof *edges); if (!p) FAIL("out of memory");
+                        edges = p; cap_edges = nc;
+                    }
+                    edges[nedges].caller = cur_fn; edges[nedges].callee = x[3]; nedges++;
+                }
+            }
         }
         i += len;
     }
@@ -853,23 +1329,25 @@ uint32_t *vka_memu_shuffle_lds(const uint32_t *w, size_t nw, uint32_t shared_max
         }
         i += len;
     }
-    if ((sgid_var && scalar_kind(&m, sgid_ty) != 'u' && scalar_kind(&m, sgid_ty) != 'i')
-        || (sgsz_var && scalar_kind(&m, sgsz_ty) != 'u' && scalar_kind(&m, sgsz_ty) != 'i')
+    if ((!single_sg && ((sgid_var && scalar_kind(&m, sgid_ty) != 'u' && scalar_kind(&m, sgid_ty) != 'i')
+                        || (sgsz_var && scalar_kind(&m, sgsz_ty) != 'u' && scalar_kind(&m, sgsz_ty) != 'i')))
         || (sgl_var && scalar_kind(&m, sgl_ty) != 'u' && scalar_kind(&m, sgl_ty) != 'i')) goto nope;
 
-    // New types, constants, workgroup scratch array (2 alternating rows), and any missing subgroup built-ins
+    // New types, constants, workgroup scratch array (nrows alternating rows), and any missing subgroup built-ins
     B.m = &m; B.next = m.bound;
     B.t_u32 = ty(&B, OpTypeInt, 32, 0, 0, 2);
-    uint32_t c_2w = cu(&B, 2u * words), c_w = cu(&B, words), c_scope_sg = cu(&B, 3u), c_sem_wg = cu(&B, 0x108u);
-    uint32_t t_arr = ty(&B, OpTypeArray, B.t_u32, c_2w, 0, 2);
+    uint32_t c_tot = cu(&B, nrows * words), c_scope_sg = cu(&B, 3u), c_sem_wg = cu(&B, 0x108u);
+    uint32_t row_base_c[SHUF_MAX_ROWS] = {0};
+    for (uint32_t r = 1; r < nrows; r++) row_base_c[r] = cu(&B, r * words);
+    uint32_t t_arr = ty(&B, OpTypeArray, B.t_u32, c_tot, 0, 2);
     uint32_t p_arr = ptr(&B, SCWorkgroup, t_arr), p_wg_u32 = ptr(&B, SCWorkgroup, B.t_u32);
     uint32_t xs = gvar(&B, p_arr, SCWorkgroup);
     uint32_t add_ifc[4] = {0}; int nadd = 0;
     if (m.w[1] >= 0x00010400u) add_ifc[nadd++] = xs;
-    if (!sgid_var || !sgsz_var || !sgl_var) {
-        uint32_t p_in_u32 = ptr(&B, SCInput, B.t_u32);
-        if (!sgid_var) { sgid_var = gvar(&B, p_in_u32, SCInput); sgid_ty = B.t_u32; INS(&A, OpDecorate, sgid_var, DecBuiltIn, BISubgroupId); add_ifc[nadd++] = sgid_var; }
-        if (!sgsz_var) { sgsz_var = gvar(&B, p_in_u32, SCInput); sgsz_ty = B.t_u32; INS(&A, OpDecorate, sgsz_var, DecBuiltIn, BISubgroupSize); add_ifc[nadd++] = sgsz_var; }
+    {
+        uint32_t p_in_u32 = (!sgl_var || (!single_sg && (!sgid_var || !sgsz_var))) ? ptr(&B, SCInput, B.t_u32) : 0;
+        if (!single_sg && !sgid_var) { sgid_var = gvar(&B, p_in_u32, SCInput); sgid_ty = B.t_u32; INS(&A, OpDecorate, sgid_var, DecBuiltIn, BISubgroupId); add_ifc[nadd++] = sgid_var; }
+        if (!single_sg && !sgsz_var) { sgsz_var = gvar(&B, p_in_u32, SCInput); sgsz_ty = B.t_u32; INS(&A, OpDecorate, sgsz_var, DecBuiltIn, BISubgroupSize); add_ifc[nadd++] = sgsz_var; }
         if (!sgl_var) { sgl_var = gvar(&B, p_in_u32, SCInput); sgl_ty = B.t_u32; INS(&A, OpDecorate, sgl_var, DecBuiltIn, BISubgroupLocalInvocationId); add_ifc[nadd++] = sgl_var; }
     }
 
@@ -900,93 +1378,73 @@ uint32_t *vka_memu_shuffle_lds(const uint32_t *w, size_t nw, uint32_t shared_max
     if (A.n) { sb_raw(&O, A.w, A.n); A.n = 0; }
     size_t tpos = O.n;
 
-    // Pass 2: rewrite eligible shuffles in function bodies with two alternating LDS rows and block-local value reuse
-    canon = malloc(m.bound * 4); is_fvar = calloc(m.bound, 1); fvar_val = calloc(m.bound, 4); fvar_gen = calloc(m.bound, 4);
-    if (!canon || !is_fvar || !fvar_val || !fvar_gen) FAIL("out of memory");
-    for (uint32_t k = 0; k < m.bound; k++) canon[k] = k;
-    uint32_t rows[2] = {0, 0}, sg_base0 = 0, sg_base1 = 0, sgl_val = 0, gen = 1;
-    int dirty[2] = {0, 0};
-    fn_t f = {&B, &O};
+    // Pass 2: rewrite eligible shuffles in function bodies with single-block leaf inlining, up to 4 LDS rows, and batched subgroup barriers
+    C.m = &m; C.B = &B; C.O = &O; C.f = (fn_t){&B, &O}; C.gen = 1;
+    C.xs = xs; C.p_wg_u32 = p_wg_u32; C.sgid_var = sgid_var; C.sgid_ty = sgid_ty; C.sgsz_var = sgsz_var; C.sgsz_ty = sgsz_ty;
+    C.sgl_var = sgl_var; C.sgl_ty = sgl_ty; C.c_scope_sg = c_scope_sg; C.c_sem_wg = c_sem_wg; C.nrows = nrows; C.single_sg = single_sg;
+    memcpy(C.row_base_c, row_base_c, sizeof row_base_c);
+    if (!sctx_grow(&C, m.bound + 256)) FAIL("out of memory");
+    memcpy(C.rtype, m.rtype, (size_t)m.bound * 4);
+
     for (size_t i = m.first_fn; i < m.n;) {
         uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
         i += len;
-        if (op == OpLabel || op == OpFunctionEnd) {
-            rows[0] = rows[1] = 0; dirty[0] = dirty[1] = 0; sg_base0 = sg_base1 = sgl_val = 0; gen++;
-            sb_raw(&O, x, len);
-            continue;
-        }
-        if (op == OpSelectionMerge || op == OpLoopMerge || op == OpBranch || op == OpBranchConditional || op == OpSwitch
-            || op == OpReturn || op == OpReturnValue || op == OpUnreachable || op == OpKill || op == OpTerminateInvocation) {
-            if (dirty[0] || dirty[1]) INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg);
-            rows[0] = rows[1] = 0; dirty[0] = dirty[1] = 0;
-            sb_raw(&O, x, len);
-            continue;
-        }
-        if (op == OpFunctionCall) {
-            gen++;
-            if (len >= 4 && x[3] < m.bound && exch[x[3]]) {
-                if (dirty[0] || dirty[1]) INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg);
-                rows[0] = rows[1] = 0; dirty[0] = dirty[1] = 0;
-            }
-            sb_raw(&O, x, len);
-            continue;
-        }
-        if (op == OpVariable && len >= 4 && x[3] == SCFunction && x[2] < m.bound && scalar_kind(&m, ptr_pointee(&m, x[1], NULL))) is_fvar[x[2]] = 1;
-        else if (op == OpStore && len >= 3 && x[1] < m.bound && is_fvar[x[1]] && x[2] < m.bound) { fvar_val[x[1]] = canon[x[2]]; fvar_gen[x[1]] = gen; }
-        else if (op == OpLoad && len >= 4 && x[2] < m.bound && x[3] < m.bound && is_fvar[x[3]] && fvar_gen[x[3]] == gen) canon[x[2]] = fvar_val[x[3]];
-        else if ((op == OpBitcast || op == OpCopyObject) && len >= 4 && x[2] < m.bound && x[3] < m.bound) canon[x[2]] = canon[x[3]];
-
-        if (op == OpGroupNonUniformShuffle && shuf_ok(&m, x, len)) {
-            uint32_t res_ty = x[1], res_id = x[2], val = x[4], lane = x[5];
-            uint32_t key = val < m.bound ? canon[val] : val;
-            if (!sg_base0) {
-                uint32_t idv = ld(&f, sgid_ty, sgid_var);
-                if (sgid_ty != B.t_u32) idv = op1(&f, OpBitcast, B.t_u32, idv);
-                uint32_t szv = ld(&f, sgsz_ty, sgsz_var);
-                if (sgsz_ty != B.t_u32) szv = op1(&f, OpBitcast, B.t_u32, szv);
-                sg_base0 = op2(&f, OpIMul, B.t_u32, idv, szv);
-            }
-            int row = rows[0] == key ? 0 : rows[1] == key ? 1 : -1;
-            uint32_t base;
-            if (row < 0) {
-                if (dirty[0] && dirty[1]) { INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg); dirty[0] = dirty[1] = 0; }
-                if (!dirty[0] && !rows[0]) row = 0;
-                else if (!dirty[1] && !rows[1]) row = 1;
-                else row = !dirty[0] ? 0 : 1;
-                if (row == 1 && !sg_base1) sg_base1 = op2(&f, OpIAdd, B.t_u32, sg_base0, c_w);
-                base = row == 0 ? sg_base0 : sg_base1;
-                if (!sgl_val) {
-                    sgl_val = ld(&f, sgl_ty, sgl_var);
-                    if (sgl_ty != B.t_u32) sgl_val = op1(&f, OpBitcast, B.t_u32, sgl_val);
+        if (op == OpFunctionCall && len >= 4 && x[3] < m.bound && inlinable[x[3]]) {
+            uint32_t callee = x[3], call_rt = x[1], call_res = x[2];
+            imap_ent imap[160];
+            int nimap = 0, pidx = 0, narg = (int)(len - 4);
+            for (size_t h = fn_start[callee]; h < fn_end[callee];) {
+                uint32_t hop = m.w[h] & 0xffff, hlen = m.w[h] >> 16; const uint32_t *hx = m.w + h;
+                h += hlen;
+                if (hop == OpFunctionParameter) {
+                    if (pidx < narg && nimap < 160) { imap[nimap].old_id = hx[2]; imap[nimap].new_id = x[4 + pidx]; nimap++; }
+                    pidx++;
+                    continue;
                 }
-                uint32_t vu = res_ty == B.t_u32 ? val : op1(&f, OpBitcast, B.t_u32, val);
-                INS(&O, OpStore, chain1(&f, p_wg_u32, xs, op2(&f, OpIAdd, B.t_u32, base, sgl_val)), vu);
-                INS(&O, OpControlBarrier, c_scope_sg, c_scope_sg, c_sem_wg);
-                rows[row] = key; dirty[0] = dirty[1] = 0;
-            } else {
-                base = row == 0 ? sg_base0 : sg_base1;
+                if (hop == OpLabel || hop == OpReturn) continue;
+                if (hop == OpReturnValue) {
+                    if (!sctx_grow(&C, call_res + 1)) FAIL("out of memory");
+                    C.rtype[call_res] = call_rt;
+                    uint32_t copy[4] = {4u << 16 | OpCopyObject, call_rt, call_res, imap_get(imap, nimap, hx[1])};
+                    sctx_emit(&C, copy, 4, exch);
+                    continue;
+                }
+                uint32_t buf[16];
+                buf[0] = hx[0];
+                if (!no_result(hop)) {
+                    uint32_t nid = B.next++;
+                    if (!sctx_grow(&C, nid + 1)) FAIL("out of memory");
+                    C.rtype[nid] = hx[1];
+                    if (nimap < 160) { imap[nimap].old_id = hx[2]; imap[nimap].new_id = nid; nimap++; }
+                    buf[1] = hx[1]; buf[2] = nid;
+                    uint32_t k0 = (hop == OpExtInst) ? 5u : 3u;
+                    uint32_t k1 = (hop == OpCompositeExtract) ? 4u : (hop == OpCompositeInsert || hop == OpVectorShuffle) ? 5u : hlen;
+                    if (k1 > hlen) k1 = hlen;
+                    for (uint32_t k = 3; k < hlen; k++) buf[k] = (k >= k0 && k < k1) ? imap_get(imap, nimap, hx[k]) : hx[k];
+                } else {
+                    uint32_t k1 = (hop == OpStore && hlen > 3) ? 3u : hlen;
+                    for (uint32_t k = 1; k < hlen; k++) buf[k] = k < k1 ? imap_get(imap, nimap, hx[k]) : hx[k];
+                }
+                sctx_emit(&C, buf, hlen, exch);
             }
-            dirty[row] = 1;
-            uint32_t lu = scalar_kind(&m, m.rtype[lane]) == 'u' ? lane : op1(&f, OpBitcast, B.t_u32, lane);
-            uint32_t ptr_r = chain1(&f, p_wg_u32, xs, op2(&f, OpIAdd, B.t_u32, base, lu));
-            if (res_ty == B.t_u32) INS(&O, OpLoad, B.t_u32, res_id, ptr_r);
-            else { uint32_t raw = ld(&f, B.t_u32, ptr_r); INS(&O, OpBitcast, res_ty, res_id, raw); }
             continue;
         }
-        sb_raw(&O, x, len);
+        sctx_emit(&C, x, len, exch);
     }
 
-    if (B.T.oom || O.oom || A.oom) FAIL("out of memory");
+    if (B.T.oom || O.oom || A.oom || C.oom) FAIL("out of memory");
     {
         uint32_t *o = malloc((O.n + B.T.n) * 4); if (!o) FAIL("out of memory");
         memcpy(o, O.w, tpos * 4); memcpy(o + tpos, B.T.w, B.T.n * 4); memcpy(o + tpos + B.T.n, O.w + tpos, (O.n - tpos) * 4);
         o[3] = B.next; *out_nw = O.n + B.T.n;
         if (added_bytes) *added_bytes = add_b;
-        free(O.w); free(A.w); free(B.T.w); free(exch); free(edges); free(canon); free(is_fvar); free(fvar_val); free(fvar_gen); mod_free(&m);
+        free(O.w); free(A.w); free(B.T.w); free(exch); free(has_dec); free(inlinable); free(fn_start); free(fn_end); free(edges);
+        free(C.canon); free(C.fvar_val); free(C.fvar_gen); free(C.rtype); free(C.is_fvar); free(C.is_pdep); mod_free(&m);
         return o;
     }
 nope:
 fail:
-    free(O.w); free(A.w); free(B.T.w); free(exch); free(edges); free(canon); free(is_fvar); free(fvar_val); free(fvar_gen); mod_free(&m);
+    free(O.w); free(A.w); free(B.T.w); free(exch); free(has_dec); free(inlinable); free(fn_start); free(fn_end); free(edges);
+    free(C.canon); free(C.fvar_val); free(C.fvar_gen); free(C.rtype); free(C.is_fvar); free(C.is_pdep); mod_free(&m);
     return NULL;
 }
