@@ -75,6 +75,21 @@ int main(void) {
           host += 16700000; uint64_t late = (f == 600 || f == 1800 || f == 3000) ? 60000000 : 200000;
           double y = vktk_add(&k, (uint64_t)((host - 1000000000000ull) * 19.2e6 / 1e9), host + late); if (y > 0) x = y; }
       CHECK(x > 0 && fabs(x / real - 1) < 0.002 && vktk_pick(52.08, x) == 52.08, "three late completions: %.3f ns", x); }
+    // Loading screen with the GPU powered down (52,325 ns, 1000x the driver's period): rejected as implausible
+    CHECK(vktk_pick(52.08, 52325.48) == 52.08 && !vktk_plausible(52.08, 52325.48), "loading screen 1000x tick rejected");
+    CHECK(vktk_pick(52.08, 1.0) == 52.08 && !vktk_plausible(52.08, 1.0), "implausibly short tick rejected");
+    // Long session (2 hours) with an 80 ms late completion every 2 minutes (60 hitches): isolated hitches age out of the sliding ring instead of drifting downward forever
+    { vktk k = {0}; double x = 0; uint64_t host = 1000000000000ull;
+      for (int f = 0; f < 7200 * 60; f++) {
+          host += 16700000; uint64_t late = (f > 0 && f % (120 * 60) == 0) ? 80000000 : 200000;
+          double y = vktk_add(&k, (uint64_t)((host - 1000000000000ull) * 19.2e6 / 1e9), host + late); if (y > 0) x = y; }
+      CHECK(x > 0 && fabs(x / real - 1) < 0.002 && vktk_pick(52.08, x) == 52.08, "2-hour session with 60 hitches: %.3f ns", x); }
+    // Mid-session pause menu (30 s play, then 60 s idle at 56 %): the best play median holds instead of bouncing back up
+    { vktk k = {0}; double x = 0; uint64_t host = 1000000000000ull, gpu = 0;
+      for (int f = 0; f < 90 * 60; f++) {
+          uint64_t step = 16700000; host += step; gpu += f < 30 * 60 ? step : step * 56 / 100;
+          double y = vktk_add(&k, (uint64_t)(gpu * 19.2e6 / 1e9) + 777, host + 200000); if (y > 0) x = y; }
+      CHECK(x > 0 && fabs(x / real - 1) < 0.001 && vktk_pick(52.08, x) == 52.08, "play then 60 s pause menu: %.3f ns", x); }
     if (!fails) printf("t_android_tstick: ok\n");
     return fails != 0;
 }
