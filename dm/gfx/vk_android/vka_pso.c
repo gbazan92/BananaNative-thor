@@ -340,14 +340,30 @@ static VkResult ps_make(uint64_t key, int gfx, const void *ci0, const VkAllocati
         else { cc = *(const VkComputePipelineCreateInfo *)ci0; fbi.pNext = cc.pNext; cc.pNext = &fbi; ci = &cc; }
         got = &own;
     }
-    uint64_t tc = now_ns();
-    VkResult r = gfx ? rg(V.dev, c, 1, ci, a, p) : rc(V.dev, c, 1, ci, a, p);
-    uint64_t t1 = now_ns();
-    // Whether the driver took the blob. Turnip sets only VALID in creation feedback, never APPLICATION_PIPELINE_CACHE_HIT, for a pipeline it makes from the blob in
-    // well under a millisecond (DM_VK_PSTORE_CHECK, 2026-11-25), so feedback alone counted every stored pipeline as compiled again and put it again: the store grew
-    // 148 -> 298 MB in one run. Taken: the hit bit, or made within DM_VK_PSTORE_HIT_MS (default 20; a compile takes tens to hundreds of milliseconds)
+    // Whether the driver took the blob (vka_pstore.h vkps_probe_first, vkps_taken). Creation feedback does not say: Turnip sets only VALID for a pipeline it makes from
+    // the blob in well under a millisecond (DM_VK_PSTORE_CHECK, 2026-11-25: counted as compiled, every stored pipeline was put again, 148 -> 298 MB in one run), and
+    // sets APPLICATION_PIPELINE_CACHE_HIT for the whole pipeline when any stage was found in a cache, a stage compiled beside it (Ocarina of Time after an ir3 option
+    // change, 2026-11-28: 200 pipelines a start "hit for some stages; vertex 8 ms, fragment 42 ms", counted as taken and never put, so every start compiled them
+    // again). With pipelineCreationCacheControl the blob is tried alone first (FAIL_ON_PIPELINE_COMPILE_REQUIRED): refused, the pipeline is compiled from an empty
+    // cache (the blob put then holds this compile's entries, not the stale ones) and put. Without it: taken when made within DM_VK_PSTORE_HIT_MS (default 20)
     static int hit_ms = -1; if (hit_ms < 0) hit_ms = VKA_ENV("DM_VK_PSTORE_HIT_MS", 20);
-    int took = had && ((got->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) || t1 - tc < (uint64_t)hit_ms * 1000000ull);
+    VkPipelineCreateFlags cf = gfx ? ((const VkGraphicsPipelineCreateInfo *)ci)->flags : ((const VkComputePipelineCreateInfo *)ci)->flags;
+    int probe = vkps_probe_first(had, V.cache_ctl, (cf & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0), probe_ok = 0;
+    uint64_t tc = now_ns();
+    VkResult r = VK_PIPELINE_COMPILE_REQUIRED;
+    if (probe) {
+        if (gfx) { VkGraphicsPipelineCreateInfo g2 = *(const VkGraphicsPipelineCreateInfo *)ci; g2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT; r = rg(V.dev, c, 1, &g2, a, p); }
+        else { VkComputePipelineCreateInfo k2 = *(const VkComputePipelineCreateInfo *)ci; k2.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT; r = rc(V.dev, c, 1, &k2, a, p); }
+        probe_ok = r == VK_SUCCESS;
+        if (!probe_ok) {
+            *p = VK_NULL_HANDLE;   // (a refused make hands back no pipeline)
+            VkPipelineCacheCreateInfo eci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; VkPipelineCache e = VK_NULL_HANDLE;
+            if (!vk.vkCreatePipelineCache(V.dev, &eci, NULL, &e)) { vk.vkDestroyPipelineCache(V.dev, c, NULL); c = e; }   // (none made: the blob's cache stays)
+        }
+    }
+    if (!probe_ok) { tc = now_ns(); r = gfx ? rg(V.dev, c, 1, ci, a, p) : rc(V.dev, c, 1, ci, a, p); }
+    uint64_t t1 = now_ns();
+    int took = vkps_taken(probe, probe_ok, had, (got->flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0, t1 - tc, hit_ms);
     if (r == VK_SUCCESS && took) atomic_fetch_add(&g_ps_hit, 1);
     else if (r == VK_SUCCESS) {
         size_t q = 0; void *d = NULL; int put = 0;

@@ -378,7 +378,7 @@ static _Atomic uint64_t g_cal_post[8];   // when a slot's submission had its com
 // Without it every report of a submission reads the same time (the completion)
 enum { SEGQ = 128 };   // queries per submission slot
 static VkQueryPool g_sqp; static int g_sq_n, g_sq_base, g_seg = -1;
-static PFN_vkGetQueryPoolResults g_sq_get; static double g_sq_ns;
+static PFN_vkGetQueryPoolResults g_sq_get; static _Atomic double g_sq_ns;
 // Segment timestamps are read when a submission's effects run (post_run), which for a report carried to a later signal can be after its slot has been reused and its
 // queries reset (a frame has more submissions than NSLOT slots). A slot keeps the results of its last SHN uses (sh_save, at the reuse, once its work is done); a report knows
 // its slot's use (pop.q0)
@@ -418,8 +418,9 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
     // DM_VK_TS_LOG=<submissions>: what the game reads from its timestamp reports: per submission with reports, its completion time (ms on the guest clock, mod 100 s) and each
     // report's type, address and time relative to the completion (negative: earlier), as written into memory below
     static _Atomic int tslog = -1; int tsl = atomic_load(&tslog); if (tsl < 0) { tsl = VKA_ENV("DM_VK_TS_LOG", 0); atomic_store(&tslog, tsl); }
+    double sq_ns = atomic_load_explicit(&g_sq_ns, memory_order_relaxed);
     if (tsl > 0) { char b[700], lb[160]; int k = 0, nt = 0, shown = 0; uint64_t first = 0, last = 0; lb[0] = 0;
-        for (int i = 0, q = 0; i < n; i++) if (ops[i].kind == 2) { uint64_t tk = ticks; double gms = -1; if (ops[i].v && g_sqp && q < nq) { gms = (double)(tmax - gq[q]) * g_sq_ns / 1e6; uint64_t back = (uint64_t)((double)(tmax - gq[q]) * g_sq_ns); tk = nvn_timestamp_from_ns(g > back ? g - back : 0); } q += ops[i].v ? 1 : 0;
+        for (int i = 0, q = 0; i < n; i++) if (ops[i].kind == 2) { uint64_t tk = ticks; double gms = -1; if (ops[i].v && g_sqp && q < nq) { gms = (double)(tmax - gq[q]) * sq_ns / 1e6; uint64_t back = (uint64_t)((double)(tmax - gq[q]) * sq_ns); tk = nvn_timestamp_from_ns(g > back ? g - back : 0); } q += ops[i].v ? 1 : 0;
             if (ops[i].type != NVN_COUNTER_TYPE_TIMESTAMP && ops[i].type != NVN_COUNTER_TYPE_TIMESTAMP_TOP) continue;
             uint64_t ns = nvn_timestamp_to_ns(tk); if (!nt) first = ns; last = ns; nt++;
             char one[160]; snprintf(one, sizeof one, " [%s %#llx %+.2f%s%s slot %d gpu-%.2f]", ops[i].type == NVN_COUNTER_TYPE_TIMESTAMP_TOP ? "top" : "bot", (unsigned long long)ops[i].addr, ((double)ns - (double)nvn_timestamp_to_ns(ticks)) / 1e6, ops[i].v ? "" : " completion", "", ops[i].v ? (int)((ops[i].v - 1) / SEGQ) : -1, gms);
@@ -436,7 +437,7 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
             continue;
         }
         if (ops[i].kind == 2 && ops[i].v) {   // a segment timestamp: the completion time less the GPU time from this report to the last
-            uint64_t back = (uint64_t)((double)(tmax - gq[q++]) * g_sq_ns); uint64_t tk = nvn_timestamp_from_ns(g > back ? g - back : 0), tt = ops[i].type;
+            uint64_t back = (uint64_t)((double)(tmax - gq[q++]) * sq_ns); uint64_t tk = nvn_timestamp_from_ns(g > back ? g - back : 0), tt = ops[i].type;
             uint64_t rec[2] = {DM_GAME_RENDER_COND ? 0 : tk, tk}; (void)tt;
             memcpy((void *)(uintptr_t)ops[i].addr, rec, sizeof rec); continue;
         }
@@ -461,7 +462,7 @@ static void post_run(void *ops_, int n) {   // the completion thread, in submiss
 // pipeline). The span (first part's top to the last part's bottom) is kept beside it: span minus busy is the time the GPU waited for the recording (vka_gpu_span_ms).
 // Without timestamps on the queue the frame reads -1 (no GPU time) instead of 0
 static struct { PFN_vkCreateQueryPool create; PFN_vkCmdResetQueryPool reset; PFN_vkCmdWriteTimestamp write; PFN_vkGetQueryPoolResults get; } qf;
-static VkQueryPool g_qp; static int g_ts_ok = -1; static double g_ts_ns;   // nanoseconds per tick
+static VkQueryPool g_qp; static int g_ts_ok = -1; static _Atomic double g_ts_ns;   // nanoseconds per tick
 enum { GRING = 64 };
 static struct { _Atomic uint64_t frame, ns, t0, t1, span; _Atomic int pending; } g_gpu[GRING];
 static uint64_t g_slot_frame[8]; static uint8_t g_slot_ts[8]; static uint32_t g_slot_parts[8]; static uint32_t g_part_seen; static uint32_t g_part_draws[8][33];   // g_part_draws: draws recorded in each part of a slot's submission (vka_hangparts.h)
@@ -476,8 +477,8 @@ static int ts_init(void) {
     qf.write = (PFN_vkCmdWriteTimestamp)vk.vkGetDeviceProcAddr(V.dev, "vkCmdWriteTimestamp"); qf.get = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
     VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = NSLOT * QPS};
     if (!qf.create || !qf.reset || !qf.write || !qf.get || qf.create(V.dev, &ci, NULL, &g_qp)) { VRED("GPU time: no timestamp query pool"); return 0; }
-    g_ts_ns = V.props.limits.timestampPeriod; g_ts_ok = 1;
-    VLOG("GPU time: timestamps at %.2f ns a tick", g_ts_ns);
+    atomic_store_explicit(&g_ts_ns, V.props.limits.timestampPeriod, memory_order_relaxed); g_ts_ok = 1;
+    VLOG("GPU time: timestamps at %.2f ns a tick", atomic_load_explicit(&g_ts_ns, memory_order_relaxed));
     return 1;
 }
 // DM_VK_TSCAL=n (diagnostic, live): for the next n submissions, the host's times for each part beside the GPU's own. A submission's GPU time is known in GPU ticks
@@ -532,39 +533,46 @@ static int cal_now(uint64_t *ticks, uint64_t *host) {   // a GPU tick and the ho
 }
 static void cal_log(unsigned slot, uint64_t f, uint32_t np, const uint64_t *t, uint64_t busy) {
     if (atomic_fetch_sub(&g_tscal, 1) <= 0) return;
+    double ts_ns = atomic_load_explicit(&g_ts_ns, memory_order_relaxed);
     double s0 = (double)atomic_load(&g_cal_sub[slot][0]), post = (double)atomic_load(&g_cal_post[slot]), sn = (double)atomic_load(&g_cal_sub[slot][np - 1]);
-    double span = (double)(t[2 * np - 1] - t[0]) * g_ts_ns / 1e6, host = post ? (post - s0) / 1e6 : -1;
+    double span = (double)(t[2 * np - 1] - t[0]) * ts_ns / 1e6, host = post ? (post - s0) / 1e6 : -1;
     char b[1000], c[260]; size_t l = 0; b[0] = 0; c[0] = 0;
     uint64_t fr = g_cal_sig[slot] ? vka_tls_ret(g_cal_sig[slot]) : 0, seen0 = atomic_load(&g_cal_seenq[slot][0]), seen = atomic_load(&g_cal_seenq[slot][2 * np - 1]);
     char sb[200]; sb[0] = 0;
     if (seen0 && seen) snprintf(sb, sizeof sb, "; on the host clock the GPU began %.2f ms after the first submit and its last timestamp was readable %.2f ms after it", ((double)seen0 - s0) / 1e6, ((double)seen - s0) / 1e6);
     if (fr && post) snprintf(c, sizeof c, "; its fence was seen done %.2f ms after the first submit, %.2f ms before the completion was processed", ((double)fr - s0) / 1e6, (post - (double)fr) / 1e6);
     for (uint32_t i = 0; i < np && l + 60 < sizeof b; i++) { uint64_t hb = atomic_load(&g_cal_seenq[slot][2 * i]);
-        l += (size_t)snprintf(b + l, sizeof b - l, " %u:%.2f/%.2f+%.2f@%.2f", i + 1, ((double)atomic_load(&g_cal_sub[slot][i]) - s0) / 1e6, (double)(t[2 * i] - t[0]) * g_ts_ns / 1e6,
-                              t[2 * i + 1] > t[2 * i] ? (double)(t[2 * i + 1] - t[2 * i]) * g_ts_ns / 1e6 : 0.0, hb ? ((double)hb - s0) / 1e6 : -1.0); }
+        l += (size_t)snprintf(b + l, sizeof b - l, " %u:%.2f/%.2f+%.2f@%.2f", i + 1, ((double)atomic_load(&g_cal_sub[slot][i]) - s0) / 1e6, (double)(t[2 * i] - t[0]) * ts_ns / 1e6,
+                              t[2 * i + 1] > t[2 * i] ? (double)(t[2 * i + 1] - t[2 * i]) * ts_ns / 1e6 : 0.0, hb ? ((double)hb - s0) / 1e6 : -1.0); }
     uint64_t ct = 0, ch = 0;
-    if (cal_now(&ct, &ch)) { double beg = ((double)ch + ((double)t[0] - (double)ct) * g_ts_ns - s0) / 1e6, end = ((double)ch + ((double)t[2 * np - 1] - (double)ct) * g_ts_ns - s0) / 1e6;
+    if (cal_now(&ct, &ch)) { double beg = ((double)ch + ((double)t[0] - (double)ct) * ts_ns - s0) / 1e6, end = ((double)ch + ((double)t[2 * np - 1] - (double)ct) * ts_ns - s0) / 1e6;
                              size_t cl = strlen(c); snprintf(c + cl, sizeof c - cl, "; calibrated: the GPU began %.2f ms after the first submit and the completion was processed %.2f ms after its end", beg, host - end); }
     VLOG("gpu clock: frame %llu, %u draws, %u parts: first submit to completion processed %.2f ms, last submit to completion %.2f ms; GPU span %.2f ms, busy %.2f ms; not GPU time %.2f ms%s%s; parts submit/begin+ran@begin on the host clock:%s",
-         (unsigned long long)f, g_cal_draws[slot], np, host, post ? (post - sn) / 1e6 : -1.0, span, busy * g_ts_ns / 1e6, post ? host - span : -1.0, sb, c, b);
+         (unsigned long long)f, g_cal_draws[slot], np, host, post ? (post - sn) / 1e6 : -1.0, span, busy * ts_ns / 1e6, post ? host - span : -1.0, sb, c, b);
 }
 // The tick's real length (vka_tstick.h): each finished submission gives its last timestamp and the host time its completion was processed (g_cal_post). Once the
 // measure is in, a driver's period that is off it is replaced for every GPU time from then on (the busy times here, the segment timestamps a game reads, DM_VK_GPUPROF
 // through vka_ts_tick_ns). DM_VK_TS_TICK=0 keeps the driver's period
-static vktk g_tk; static int g_tk_done;
-double vka_ts_tick_ns(void) { return g_ts_ok > 0 ? g_ts_ns : 0; }
+// The measure goes on for the whole session (the shortest windows so far: vka_tstick.h), so the tick in use is chosen again whenever the measure moves it: the
+// windows of a nearly idle GPU (menus) read long, and those of play replace them
+static vktk g_tk; static double g_tk_use;   // g_tk_use: the tick last chosen from the measure (0: none yet)
+double vka_ts_tick_ns(void) { return g_ts_ok > 0 ? atomic_load_explicit(&g_ts_ns, memory_order_relaxed) : 0; }
 static void tick_sample(unsigned slot, uint64_t last_tick) {
     uint64_t post = atomic_load(&g_cal_post[slot]);
-    if (g_tk_done || !post) return;
+    if (!post) return;
     double m = vktk_add(&g_tk, last_tick, post);
     if (!(m > 0)) return;
-    g_tk_done = 1;
-    double drv = V.props.limits.timestampPeriod, pick = vktk_pick(drv, m); int on = VKA_ENV("DM_VK_TS_TICK", 1) != 0;
-    if (pick == drv) { VLOG("GPU time: the timestamp tick measured against the host clock is %.2f ns, as the driver's %.2f ns", m, drv); return; }
-    VLOG("GPU time: the driver reports %.2f ns a timestamp tick, but against the host clock its counter advances one tick in %.2f ns (%d windows of %.0f s): its GPU times read %.0f %% %s; %s",
-         drv, m, (int)VKTK_N, VKTK_WINDOW_NS / 1e9, fabs(m / drv - 1) * 100 / (m > drv ? m / drv : 1), m > drv ? "low" : "high",
-         on ? "GPU times use the measured tick from here on (DM_VK_TS_TICK=0 keeps the driver's)" : "the driver's is kept (DM_VK_TS_TICK=0)");
-    if (on) { g_ts_ns = m; if (g_sqp) g_sq_ns = m; }
+    double drv = V.props.limits.timestampPeriod;
+    if (!vktk_plausible(drv, m)) return;   // a loading screen with the GPU powered down can read 30,000-52,000 ns: ignore until plausible windows arrive
+    double pick = vktk_pick(drv, m); int on = VKA_ENV("DM_VK_TS_TICK", 1) != 0;
+    if (g_tk_use > 0 && fabs(pick / g_tk_use - 1) < 0.001) return;   // the same choice (the measure moved within a part in a thousand, or stays within the tolerance)
+    int first = !(g_tk_use > 0); g_tk_use = pick;
+    if (pick == drv) VLOG("GPU time: the timestamp tick measured against the host clock is %.2f ns, as the driver's %.2f ns%s", m, drv,
+                          first ? "" : on ? ": the driver's again from here on" : "");
+    else VLOG("GPU time: the driver reports %.2f ns a timestamp tick, but against the host clock its counter advances one tick in %.2f ns (the median of the %d shortest of the last %d windows of %.0f s): its GPU times read %.0f %% %s; %s",
+              drv, m, (int)VKTK_N, (int)VKTK_HIST, VKTK_WINDOW_NS / 1e9, fabs(m / drv - 1) * 100 / (m > drv ? m / drv : 1), m > drv ? "low" : "high",
+              on ? "GPU times use the measured tick from here on (DM_VK_TS_TICK=0 keeps the driver's)" : "the driver's is kept (DM_VK_TS_TICK=0)");
+    if (on) { atomic_store_explicit(&g_ts_ns, pick, memory_order_relaxed); if (g_sqp) atomic_store_explicit(&g_sq_ns, pick, memory_order_relaxed); }
 }
 static void gpu_tag_begin(uint64_t f) {
     unsigned k = f % GRING;
@@ -583,15 +591,16 @@ static void gpu_slot_done(unsigned slot) {   // the slot's fence is done: its tw
         uint64_t busy = 0, prev = 0, pmax = 0; uint32_t imax = 0;
         for (uint32_t i = 0; i < np; i++) { uint64_t a = t[2 * i] > prev ? t[2 * i] : prev, b = t[2 * i + 1]; if (b > a) { busy += b - a; if (b - a > pmax) { pmax = b - a; imax = i; } } if (b > prev) prev = b; }
         // A part's GPU time is what a driver's long-command watchdog sees (the kernel ends a submission that runs too long and the device is lost): the longest ones logged
-        double pms = pmax * g_ts_ns / 1e6; static double logged = 200;
+        double ts_ns = atomic_load_explicit(&g_ts_ns, memory_order_relaxed);
+        double pms = pmax * ts_ns / 1e6; static double logged = 200;
         if (pms >= logged) { logged = pms * 1.25; VLOG("GPU time: a part ran %.1f ms (part %u of %u of a submission of frame %llu; the longest so far)", pms, imax + 1, np, (unsigned long long)f); }
         if (np > 1 && VKA_ENV("DM_VK_PARTLOG", 0)) {   // each part's top and bottom from the first part's top: a gap between a bottom and the next top is the GPU waiting for that part
             char b[600]; size_t o = 0;
-            for (uint32_t i = 0; i < np && o < sizeof b; i++) o += (size_t)snprintf(b + o, sizeof b - o, " %.1f-%.1f", (t[2 * i] - t[0]) * g_ts_ns / 1e6, (t[2 * i + 1] - t[0]) * g_ts_ns / 1e6);
-            VLOG("GPU parts of a submission of frame %llu (ms from its first top):%s; busy %.1f", (unsigned long long)f, b, busy * g_ts_ns / 1e6);
+            for (uint32_t i = 0; i < np && o < sizeof b; i++) o += (size_t)snprintf(b + o, sizeof b - o, " %.1f-%.1f", (t[2 * i] - t[0]) * ts_ns / 1e6, (t[2 * i + 1] - t[0]) * ts_ns / 1e6);
+            VLOG("GPU parts of a submission of frame %llu (ms from its first top):%s; busy %.1f", (unsigned long long)f, b, busy * ts_ns / 1e6);
         }
-        uint64_t s0 = (uint64_t)(t[0] * g_ts_ns), s1 = (uint64_t)(t[2 * np - 1] * g_ts_ns);
-        atomic_fetch_add(&g_gpu[k].ns, (uint64_t)(busy * g_ts_ns)); atomic_fetch_add(&g_gpu[k].span, s1 - s0);
+        uint64_t s0 = (uint64_t)(t[0] * ts_ns), s1 = (uint64_t)(t[2 * np - 1] * ts_ns);
+        atomic_fetch_add(&g_gpu[k].ns, (uint64_t)(busy * ts_ns)); atomic_fetch_add(&g_gpu[k].span, s1 - s0);
         if (s0 < atomic_load(&g_gpu[k].t0)) atomic_store(&g_gpu[k].t0, s0);
         if (s1 > atomic_load(&g_gpu[k].t1)) atomic_store(&g_gpu[k].t1, s1);
         tick_sample(slot, t[2 * np - 1]);
@@ -758,7 +767,7 @@ void vka_rp_sub_begin(void) {
         if (seg_ts() && !g_sqp) {
             VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = NSLOT * SEGQ};
             if (qf.create(V.dev, &ci, NULL, &g_sqp)) { g_sqp = VK_NULL_HANDLE; g_seg = 0; VRED("segment timestamps: no query pool: one time for the whole submission"); }
-            g_sq_get = qf.get; g_sq_ns = g_ts_ns;
+            g_sq_get = qf.get; atomic_store_explicit(&g_sq_ns, atomic_load_explicit(&g_ts_ns, memory_order_relaxed), memory_order_relaxed);
         }
         if (g_sqp) qf.reset(g_cb, g_sqp, (uint32_t)g_sq_base, SEGQ);
     }
@@ -807,10 +816,11 @@ static void parts_peek(unsigned k) {
     while (g_slot_ts[k] && g_part_seen + 1 < np) {
         uint64_t t[2];
         if (qf.get(V.dev, g_qp, k * QPS + 2 * g_part_seen, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT)) break;   // (VK_NOT_READY: not run yet)
-        double ms = t[1] > t[0] ? (t[1] - t[0]) * g_ts_ns / 1e6 : 0;
+        double ts_ns = atomic_load_explicit(&g_ts_ns, memory_order_relaxed);
+        double ms = t[1] > t[0] ? (t[1] - t[0]) * ts_ns / 1e6 : 0;
         static uint64_t t00; if (!g_part_seen) t00 = t[0];
         if (ms >= 200 || VKA_ENV("DM_VK_PARTLOG", 0)) VLOG("GPU time: part %u of the submission of frame %llu being recorded ran %.1f ms (top to bottom; its top %.3f s after the first part's; read at %.3f s)",
-                                                         g_part_seen + 1, (unsigned long long)g_slot_frame[k], ms, (t[0] - t00) * g_ts_ns / 1e9, now_ns() / 1e9);
+                                                         g_part_seen + 1, (unsigned long long)g_slot_frame[k], ms, (t[0] - t00) * ts_ns / 1e9, now_ns() / 1e9);
         g_part_seen++;
     }
 }

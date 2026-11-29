@@ -2,6 +2,7 @@
 // Feature and extension choices follow the probe of android/spike (results/honor-pnm-n49.md): placed memory maps, buffer device addresses, update-after-bind arrays, display timing
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_ir3opt.h"
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <stdio.h>
@@ -172,6 +173,16 @@ static void fp_wrap_compiles(void) {
     if ((g_ccp = vk.vkCreateComputePipelines)) vk.vkCreateComputePipelines = fp_ccp;
     if ((g_cdsl = vk.vkCreateDescriptorSetLayout)) vk.vkCreateDescriptorSetLayout = ps_cdsl;
     if ((g_cpl = vk.vkCreatePipelineLayout)) vk.vkCreatePipelineLayout = ps_cpl;
+}
+// Turnip's ir3 compiler options in the environment (vka_ir3opt.h: nopreamble, DM_VK_IR3_NOPREAMBLE=0 keeps the driver's preambles), before the process's first device:
+// the readiness check's (vka_readiness.c, quiet) or this one's. Mesa reads IR3_SHADER_DEBUG once a process, when a device's compiler is made
+void vka_ir3_env(int driver_id, int quiet) {
+    const char *cur = getenv("IR3_SHADER_DEBUG"), *sw = getenv("DM_VK_IR3_NOPREAMBLE"); char v[256];
+    int set = vkir3_debug(driver_id, cur, sw, v, sizeof v);
+    if (set) setenv("IR3_SHADER_DEBUG", v, 1);
+    if (!quiet && driver_id == VKIR3_TURNIP)
+        VLOG("ir3: IR3_SHADER_DEBUG=%s%s (DM_VK_IR3_NOPREAMBLE=0 keeps the driver's shader preambles; read when the process's first device was made)",
+             getenv("IR3_SHADER_DEBUG") ? getenv("IR3_SHADER_DEBUG") : "", set ? " set now" : "");
 }
 static int init_once(void) {
     void *lib = vka_driver_open();   // DM_VK_DRIVER: a custom driver through libadrenotools (vka_driver.c); NULL = the system's
@@ -344,6 +355,7 @@ static int init_once(void) {
     float prio = 1.f;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = V.qf, .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci, .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext};
+    vka_ir3_env((int)pdr0.driverID, 0);   // Turnip's compiler options, before the device whose compiler reads them (vka_ir3opt.h)
     void vka_kgsl_before(int has_ext), vka_kgsl_after(int has_hint); vka_kgsl_before(x_ph);   // the kernel contexts the device's queue gets (the KGSL floor below)
     if ((r = vk.vkCreateDevice(V.pd, &dci, vka_hostmem_callbacks(), &V.dev))) { VRED("vkCreateDevice %d", r); return 0; }
 #define D(f) vk.f = (PFN_##f)vk.vkGetDeviceProcAddr(V.dev, #f);

@@ -208,3 +208,16 @@ static void vkps_close(vkps *s) {
 }
 static inline uint32_t vkps_count(vkps *s) { pthread_mutex_lock(&s->mu); uint32_t n = s->n; pthread_mutex_unlock(&s->mu); return n; }
 static inline uint64_t vkps_bytes(vkps *s) { pthread_mutex_lock(&s->mu); uint64_t n = s->end; pthread_mutex_unlock(&s->mu); return n; }
+
+// Whether a stored blob was taken by the driver (vka_pso.c ps_make), the part that needs no device. With pipelineCreationCacheControl the pipeline is first made
+// from the blob cache-only (FAIL_ON_PIPELINE_COMPILE_REQUIRED) unless the caller asked for that itself: probe_first
+static inline int vkps_probe_first(int had, int cache_ctl, int caller_fail) { return had && cache_ctl && !caller_fail; }
+// taken: probed, its result (probe_ok: made without a compile); otherwise the make's time against hit_ms alone. The driver's whole-pipeline hit bit does not say
+// the blob was taken: Turnip sets it when any stage was found in a cache (a stage compiled beside it, tens to hundreds of ms), and never for a pipeline it made
+// from the blob in well under a millisecond (only VALID)
+static inline int vkps_taken(int probed, int probe_ok, int had, int hit_bit, uint64_t ns, int hit_ms) {
+    (void)hit_bit;
+    if (!had) return 0;
+    if (probed) return probe_ok;
+    return ns < (uint64_t)hit_ms * 1000000ull;
+}
