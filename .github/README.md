@@ -1,114 +1,135 @@
 <p align="center"><img src="../android/images/logo.svg" alt="Banana Native logo" width="128"></p>
 
-# Banana Native
+# Banana Native for AYN Thor Pro (unofficial fork)
 
-Banana Native runs Switch 2 games from your own dumps on Android phones. Like Wine, it emulates no hardware: the
-game's own ARM64 code runs on the phone's CPU, Banana Native supplies the system services it calls and translates its
-graphics to Vulkan. It is an Android port of [nxnative](https://github.com/seedds/nxnative) by seedds.
+An unofficial, personal fork of [Banana Native](https://git.eden-emu.dev/moceure/BananaNative), tuned and tested only
+on the **AYN Thor Pro** (Adreno 740) with the Turnip GPU driver, for one game: *The Legend of Zelda: Ocarina of Time*
+(`0400486024DEC000`).
 
-> [!NOTE]
-> Unofficial and experimental. Not affiliated with Nintendo, nxnative or Eden. The project contains no Nintendo code,
-> firmware or keys and decrypts nothing: it reads only a dump of a game you own, made from your own console. Most of the
-> code was written with an AI coding assistant (Claude) and tested by hand. [More](../docs/players/about.md).
+> [!CAUTION]
+> This is **not** the official Banana Native. It is not affiliated with or endorsed by the Banana Native developers,
+> nxnative, Eden, AYN or Nintendo. Don't report problems with this build to the upstream project: use this
+> repository's [issues](https://github.com/gbazan92/BananaNative-thor/issues). Read the [disclaimer](#disclaimer) before
+> you install it.
 
-## Games
+## Who it is for
 
-| Game | Version | Status | Notes |
-|---|---|---|---|
-| Donkey Kong Bananza (`040074A01BF12000`) | update 458752 | Supported | 30 fps |
-| Fire Emblem Fortune's Weave (`04007EF01F8AE000`) | update 131072 | Supported | 30 fps; native 4:3 option; on Adreno 740 pick Turnip |
-| Mario Kart World (`0400C3F00006E000`) | 1.8.0 | Supported | a phone cooler is recommended |
-| Pokémon Pokopia (`0400A3A01EE4C000`) | update 655360 (Ver. 2.0.1) | Supported | about 60 fps |
-| The Legend of Zelda: Ocarina of Time (`0400486024DEC000`) | 2.0 | Experimental | plays on the system driver and Turnip, full foliage; about 30 fps in Kokiri Forest, 50 indoors |
-| Star Fox (`0400E88025B1A000`) | update 131072 | Supported | played from start to finish by a player, who reported no problems; frame rate and memory not measured |
-| Mario Tennis Fever (`0400D4201C6EA000`) | update 327680 (1.1.1) | Experimental | plays at 60 fps on Turnip on the tested phone; Qualcomm's own driver stalls and shows dark patches on the player intros; a long first Prepare (35,045 shaders) |
-| Fast Fusion (`040041E0212AE000`) | update 262144 | Experimental | in bring-up: title, menus and races at about 60 fps on the system driver and Turnip on the tested phone; the game's own GRAPHICS modes have no effect yet |
-| Hyrule Warriors: Age of Imprisonment (`04003F40232DE000`) | update 196608 | Experimental | in bring-up: menus, opening movie, cutscenes and the first field at 52-56 fps on Turnip on the tested 16 GB handheld; battles and the system driver are not tested yet |
-| Super Mario Bros. Wonder - Nintendo Switch 2 Edition (`040015100B514001`) | update 327680 (1.2.1), program 1 | Experimental | reached a first course at 30 fps on Turnip on one phone; the system driver is not tested; needs a dump with the edition's own program |
-| Splatoon Raiders (`0400380020056000`) | update 65536 | Experimental | boots and runs, but not playable yet (very low frame rate) |
-| Orbitals (`040032B023CA4000`) | update 327680 (1.1.2.0) | Experimental, preview build only | in bring-up: plays in split screen on one phone (an AYN Thor on Turnip), reported by a contributor; not tested by the maintainers |
-| Kirby and the Forgotten Land - Nintendo Switch 2 Edition (`04004D300C5AE001`) | update 65536 (1.1.0), program 1 | Experimental, preview build only | in bring-up; needs a dump with the edition's own program; not tested by the maintainers |
+- **Device:** the AYN Thor **Pro** only. Other AYN Thor models and other phones are not tested: the app may not start
+  there, or may run worse.
+- **Game:** Ocarina of Time, version 2.0 (update `131072`). The APK contains only this game's profile, so other games
+  don't run with it. For other games, use the [official app](https://git.eden-emu.dev/moceure/BananaNative/releases).
+- **Testers:** it is experimental. Expect crashes, graphical glitches and heat.
 
-> [!NOTE]
-> **Preview build only:** Orbitals and Kirby and the Forgotten Land - Nintendo Switch 2 Edition run only in the preview builds (v0.3.53-preview and later), which are offered on the Preview update channel (Settings › Updates › Update channel). The stable release does not include them yet. Preview builds are experimental; please test them and report what you find.
+## What is different from upstream
 
-The app tells you if your dump is another version. Splatoon Raiders is not playable yet: it boots and runs at a very low
-frame rate, and ships so that people can test it and help. Ocarina of Time: only version 2.0 is
-tested; the first starts are slow (minutes of loading, then low fps and black frames) until the GPU driver's pipeline cache fills.
-Games with a recommendation for your phone show it at the top of their ⋯ page: one tap applies it. Game language follows the
-phone (Polish and Thai too, where the game has them) or can be set per game. [Experimental games](../docs/guides/experimental-games.md) has their known problems and how to help.
+Changes for the Adreno 740 with Turnip, measured on the Thor Pro in Kokiri Forest:
+
+- The translated pixel shaders' preambles are off by default on Turnip (`DM_VK_IR3_NOPREAMBLE`; `=0` turns them back
+  on): about 3-4 ms less GPU time a frame in Kokiri Forest.
+- The pipeline store keeps a pipeline whose blob Turnip did not take whole, so pipelines are not compiled again on
+  every game start.
+- Render pass planning for tiled GPUs (narrower barriers, `DONT_CARE` stores), an adaptive occlusion query cap, and
+  task and mesh shader shuffles rewritten to shared memory on Turnip.
+- A longer present wait on Turnip (200 ms), and a corrected GPU timestamp tick and GPU profiler (`DM_VK_GPUPROF`), so
+  the measurements match the device.
+
+Measured on the AYN Thor Pro with Turnip Gen8 V39 (patched) and the [recommended settings](#recommended-settings):
+
+| Scene | Frame rate | GPU time a frame |
+|---|---|---|
+| Indoor areas and dungeons | 30 fps, stable | — |
+| Kokiri Forest, heaviest view | about 20 fps | 48-50 ms |
+| Kokiri Forest, walking | about 23 fps | — |
 
 ## What you need
 
-- An Android 13+ phone with a Snapdragon (Adreno) GPU and at least 12 GB of RAM, 16 GB for Mario Kart World
-  (`0400C3F00006E000`). Tested on a Snapdragon 8 Elite Gen 5 with 16 GB, with the phone's own Qualcomm (system) driver
-  and Turnip.
-- Your own dump of the game, as a folder (or a `.nup` file of one): `base/`, and `updates/<version>/` and `dlc/` if you
-  have them, each with `exefs/` and `romfs/`. XCI and encrypted (retail) NSP files don't work; a plain NSP that NSP Box wrote is read where it is, as a `.nup` is.
-- Recommended: a Windows PC or a Mac, and a phone cooler.
+- An AYN Thor Pro.
+- Your own dump of Ocarina of Time 2.0, made from your own console, as a folder (or a `.nup` file of one): `base/` and
+  `updates/<version>/`, each with `exefs/` and `romfs/`. XCI and encrypted (retail) NSP files don't work.
+- A Windows PC or a Mac to prepare the game: this build can't prepare it on the device.
+- The **Turnip Gen8 V39 (patched)** GPU driver, as a zip with `meta.json`. It is **not** included.
 
-## Setup
+## Install and set up
 
-Each game is prepared once into a **pack** (its code rewritten for Android, its shaders translated for Vulkan). A
-computer does this much faster than the phone.
+1. **Install the APK** from [Releases](https://github.com/gbazan92/BananaNative-thor/releases) and allow **All files
+   access**. Its package is `dev.nxnative.android`, so it installs next to the official app (`dev.bananative.android`)
+   without touching it. If another build with the package `dev.nxnative.android` is installed (an upstream test
+   build), back up its saves and uninstall it first: the two are signed with different keys.
+2. **Prepare the game on a computer** with this repository at the same tag as the APK: a pack made by another version
+   may not match it. Get the repository from here, then follow the upstream
+   [PC or Mac guide](../docs/guides/pc-mac-packing.md) from its step 2:
+   ```sh
+   git clone --branch v0.1.0-thor https://github.com/gbazan92/BananaNative-thor.git
+   ```
+3. **Copy the game folder and its pack** (`0400486024DEC000-work/android-pack`) to the device, next to each other, and
+   tap **Add game** in the app.
+4. **Install the GPU driver:** in the game's menu, **GPU driver** › **Install a driver zip (with meta.json)**, pick the
+   Turnip Gen8 V39 (patched) zip, and select it.
+5. **Add the extra environment:** in the game's settings, **Advanced** › **Extra environment**:
+   ```ini
+   TU_DEBUG=fp16
+   FD_MESA_DEBUG=fp16
+   ```
 
-First install the APK from [Releases](https://git.eden-emu.dev/moceure/BananaNative/releases) and allow **All files access**. Later versions come through the app's own updater.
+## Recommended settings
 
-**PC (Windows) or Mac** ([guide](../docs/guides/pc-mac-packing.md)). Mac: tested. Windows: new and not yet tested on a
-real PC — please report how it goes.
+| Setting | Value | Why |
+|---|---|---|
+| GPU driver | Turnip Gen8 V39 (patched) | The only driver this fork is tested with. The Thor's own Qualcomm driver (`0x802a4035`) crashed in a burst of pipeline compiles. |
+| Extra environment | `TU_DEBUG=fp16`, `FD_MESA_DEBUG=fp16` | Used in every measurement above. |
+| Resolution | Performance (the default) | The game profile's choice for every phone. |
+| Full vegetation | Off (the default) | The game profile's choice for every phone. |
+| Hold 60 fps, Speedhack, Unlocked frame rate | On (the default on Turnip) | The game profile's choice for Turnip. |
 
-1. Download this repository and double-click `scripts\bananative.bat` (Windows) or `scripts/bananative.command`
-   (Mac). The first time, it installs its tools (about 400 MB) into a folder you pick.
-2. Pick the game (its folder or `.nup` file) and click **Prepare**.
-3. Copy the game folder to the phone, and the pack next to it: `<title ID>-work/android-pack`.
-4. In the app, tap **Add game** and pick the game folder. It finds the pack. (Or use **Import pack…** with the pack
-   folder.)
+Leave every other setting at the app's default.
 
-**Phone only** ([guide](../docs/guides/getting-started.md)): copy the game folder to the phone, tap **Add game**, then
-**Prepare**. It runs in the background and can be paused; keep the phone on the charger. The first Prepare takes
-about 20–45 minutes (mostly translating shaders). Prepare is incremental: later runs reuse existing shaders and
-only rewrite code when its key changes (a few minutes). A computer is recommended for Mario Kart World (`0400C3F00006E000`).
+## Known issues
 
-## Problems
+- The sky is missing in Kokiri Forest, also with Speedhack off. It is under investigation.
+- No updates inside the app: check [Releases](https://github.com/gbazan92/BananaNative-thor/releases) for new
+  versions.
+- The game can't be prepared on the device (see [What you need](#what-you-need)).
 
-- Settings › **Readiness check** says what your phone is missing and fixes most items.
-- A game's ⋯ button › **Storage** › **Share log** shares its log.
-- Open an [issue](https://git.eden-emu.dev/moceure/BananaNative/issues/new/choose) with the form; questions are welcome there too. More: [Troubleshooting](../docs/guides/troubleshooting.md).
+## Reporting problems
 
-> [!IMPORTANT]
-> The official place for Banana Native is [git.eden-emu.dev/moceure/BananaNative](https://git.eden-emu.dev/moceure/BananaNative) (the GitHub repository
-> is not available at the moment): download the APK only from its releases. Nobody
-> from the project will ask you for money, keys or game files.
+Open an [issue](https://github.com/gbazan92/BananaNative-thor/issues) with the device model, the app version, the GPU
+driver, what you did and what happened, and the game's log (the game's ⋯ button › **Storage** › **Share log**). Never
+attach or link game files, packs, keys or anything from your dump: issues that ask for games or link to them are
+closed.
 
-## Guides
+## Disclaimer
 
-[Getting started](../docs/guides/getting-started.md) ·
-[PC or Mac](../docs/guides/pc-mac-packing.md) ·
-[Storage access](../docs/guides/storage-access.md) ·
-[Saves](../docs/guides/saves.md) ·
-[Packs and app updates](../docs/guides/packs-and-updates.md) ·
-[GPU drivers](../docs/guides/gpu-drivers.md) ·
-[Troubleshooting](../docs/guides/troubleshooting.md) ·
-[Experimental games](../docs/guides/experimental-games.md)
+- **No warranty.** This software is provided "as is", without warranty of any kind, express or implied (see sections
+  15 and 16 of the GPL-3.0, and the MIT [LICENSE](../LICENSE) for nxnative's files). You use it entirely at your own
+  risk.
+- **No liability.** To the maximum extent permitted by applicable law, the author of this fork is not liable for any
+  damage or loss that comes from using it, including damage to your device, overheating, loss of data or saves, or any
+  claim from third parties.
+- **No game content.** This repository and its APK contain no Nintendo code, firmware, BIOS, keys or game files, and
+  decrypt nothing. They don't explain how to obtain games and don't help with it.
+- **Your own dump, your responsibility.** Use only a dump of a game you own, made by you from your own console. You
+  alone are responsible for following the laws of your country. What you prepare (dumps and packs) stays on your own
+  devices: don't share it.
+- **Not affiliated.** Not affiliated with, endorsed by or sponsored by Nintendo, the Banana Native developers,
+  nxnative, Eden or AYN. Nintendo Switch, Nintendo Switch 2, The Legend of Zelda and Ocarina of Time are trademarks of
+  Nintendo; AYN Thor is a product name of its manufacturer. They are named here only to say what this software runs
+  on.
+- **Free, always.** No payments, donations or paid builds. Nobody connected to this fork will ask you for money, keys,
+  game files or account details.
+- **Only from here.** Download the APK only from this repository's
+  [Releases](https://github.com/gbazan92/BananaNative-thor/releases) and check its SHA-256: a copy from anywhere else
+  may be modified.
 
-## More
+Nothing in this disclaimer limits rights that the law of your country does not allow to be limited.
 
-[Features](../docs/players/features.md) ·
-[Performance](../docs/players/performance.md) ·
-[How it works](../docs/players/how-it-works.md) ·
-[About the project](../docs/players/about.md) ·
-[Videos and device reports](../docs/players/videos.md) ·
-[History](../docs/players/history.md)
+## Licence, source and credits
 
-## Contributing
+The Android app is **GPL-3.0-or-later** as a whole; nxnative's own files keep their MIT licence ([LICENSE](../LICENSE)),
+and third-party code keeps its own. See [android/NOTICE.md](../android/NOTICE.md) and the upstream
+[credits](../README.md#licence-and-credits). Each release of this fork is built from its tagged commit in this
+repository, which is the source code of that APK.
 
-Each game's note says what is known and what is open ([games table](../dm/games/README.md#games)); working on the code:
-[docs/agents](../docs/agents/README.md), [android/README.md](../android/README.md). The experimental games need the
-most help: see the issues marked
-[help wanted](https://git.eden-emu.dev/moceure/BananaNative/issues?state=open&labels=help+wanted).
-
-## Licence and credits
-
-The Android app is **GPL-3.0-or-later** as a whole; nxnative's own files keep their MIT licence. See [android/NOTICE.md](../android/NOTICE.md) and the [credits](../README.md#licence-and-credits).
-
-Use games you own. Please don't ask for games, keys or dumps.
+Built on [Banana Native](https://git.eden-emu.dev/moceure/BananaNative) by moceure and its contributors, and on
+[nxnative](https://github.com/seedds/nxnative) by seedds. The rest of the documentation (the
+[upstream README](../README.md) and `docs/`) is upstream's: where it talks about the official app, its releases or its
+updater, it doesn't apply to this fork.
