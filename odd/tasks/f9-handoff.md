@@ -15,7 +15,7 @@ Este documento es el punto de partida para **Codex** (o el próximo agente) en l
   - **Estabilidad y almacén de pipelines:** `932` pipelines cargados del almacén, **0 compilaciones repetidas** entre reinicios (`f7c58a2` probado en `154407` vs `155207`: `200` vs `20` con `0` solapamiento), tick de timestamps estable en **`52,09 ns`** (sin picos de carga ni deriva), **0 artefactos visuales**.
 - **`env` base limpio en la Thor** (`/storage/emulated/0/Android/data/dev.nxnative.android/files/env-0400486024DEC000.txt`):
   ```ini
-  DM_VK_DRIVER=/storage/emulated/0/Android/data/dev.nxnative.android/files/drivers/Turnip_Gen8_V39-patched/libvulkan_freedreno.so
+  DM_VK_DRIVER=/data/user/0/dev.nxnative.android/files/gpu_drivers/Turnip_Gen8_V39-patched
   TU_DEBUG=fp16
   FD_MESA_DEBUG=fp16
   DM_MEM_PSILOG=1
